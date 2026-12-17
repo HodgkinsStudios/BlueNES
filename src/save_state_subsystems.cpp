@@ -164,8 +164,7 @@ bool Dma::deserialize(ByteReader& r, std::string* error) {
 
 bool Apu::serialize(ByteWriter& w) const {
     w.u64(cycles_);
-    // Strict tagged tail for frame counter state. Legacy payloads are
-    // exactly the u64 cycles_ above and decode with defaults.
+    // AFC1 tail: frame-counter state (26-byte total payload legacy prefix).
     w.u8('A'); w.u8('F'); w.u8('C'); w.u8('1');
     w.u8(active_mode5_    ? 1 : 0);
     w.u8(pending_mode5_   ? 1 : 0);
@@ -174,6 +173,11 @@ bool Apu::serialize(ByteWriter& w) const {
     w.u8(pending_reset_   ? 1 : 0);
     w.u8(reset_delay_);
     w.u64(phase_);
+    // LEN1 tail: length counter state (36-byte total payload).
+    w.u8('L'); w.u8('E'); w.u8('N'); w.u8('1');
+    w.u8(len_[0]); w.u8(len_[1]); w.u8(len_[2]); w.u8(len_[3]);
+    w.u8(len_enable_);
+    w.u8(len_halt_);
     return true;
 }
 
@@ -190,11 +194,15 @@ bool Apu::deserialize(ByteReader& r, std::string* error) {
         pending_reset_ = false;
         reset_delay_ = 0;
         phase_ = 0;
+        for (int i = 0; i < 4; ++i) len_[i] = 0;
+        len_enable_ = 0;
+        len_halt_ = 0;
         return true;
     }
-    // Strict tagged tail: "AFC1" + 5 booleans as u8 + 1 u8 delay + 1 u64 phase.
-    if (r.remaining() != 4 + 5 + 1 + 8) {
-        if (error) *error = "apu: malformed frame counter tail extent";
+    // 26-byte payload: cycles + AFC1 tail only (no LEN1).
+    // 36-byte payload: cycles + AFC1 tail + LEN1 tail.
+    if (r.remaining() != 18 && r.remaining() != 28) {
+        if (error) *error = "apu: malformed tail extent";
         return false;
     }
     const std::uint8_t m0 = r.u8();
@@ -221,18 +229,53 @@ bool Apu::deserialize(ByteReader& r, std::string* error) {
         if (error) *error = "apu: frame counter reset delay out of range";
         return false;
     }
-    // Phase within the active span. Use the pending mode when a reset is
-    // in flight; the phase being validated belongs to the still-active
-    // sequence (the old mode continues during the delay).
     const std::uint64_t end = b_am5 ? 37282u : 29830u;
     if (c_phase >= end) {
         if (error) *error = "apu: frame counter phase beyond end-of-sequence";
         return false;
     }
-    if (r.remaining() != 0) {
-        if (error) *error = "apu: trailing bytes after frame counter tail";
+    // Optional LEN1 tail.
+    std::uint8_t nlen[4] = {0, 0, 0, 0};
+    std::uint8_t n_en = 0;
+    std::uint8_t n_halt = 0;
+    if (r.remaining() == 10) {
+        const std::uint8_t l0 = r.u8();
+        const std::uint8_t l1 = r.u8();
+        const std::uint8_t l2 = r.u8();
+        const std::uint8_t l3 = r.u8();
+        if (!r.ok()) { if (error) *error = "apu: truncated LEN1 marker"; return false; }
+        if (l0 != 'L' || l1 != 'E' || l2 != 'N' || l3 != '1') {
+            if (error) *error = "apu: bad LEN1 marker";
+            return false;
+        }
+        nlen[0] = r.u8();
+        nlen[1] = r.u8();
+        nlen[2] = r.u8();
+        nlen[3] = r.u8();
+        n_en   = r.u8();
+        n_halt = r.u8();
+        if (!r.ok()) { if (error) *error = "apu: truncated LEN1 body"; return false; }
+        if ((n_en & 0xF0) != 0 || (n_halt & 0xF0) != 0) {
+            if (error) *error = "apu: LEN1 enable/halt high bits set";
+            return false;
+        }
+        // A disabled channel must have count 0 (disable forces 0 at write
+        // time; a nonzero count with enable clear is an inconsistent state).
+        for (int i = 0; i < 4; ++i) {
+            if ((n_en & (1u << i)) == 0 && nlen[i] != 0) {
+                if (error) *error = "apu: LEN1 disabled channel nonzero count";
+                return false;
+            }
+        }
+    } else if (r.remaining() != 0) {
+        if (error) *error = "apu: malformed tail extent";
         return false;
     }
+    if (r.remaining() != 0) {
+        if (error) *error = "apu: trailing bytes after tail";
+        return false;
+    }
+    // Commit only after all checks passed.
     cycles_ = c;
     active_mode5_ = (b_am5 != 0);
     pending_mode5_ = (b_pm5 != 0);
@@ -241,6 +284,9 @@ bool Apu::deserialize(ByteReader& r, std::string* error) {
     pending_reset_ = (b_pres != 0);
     reset_delay_ = b_delay;
     phase_ = c_phase;
+    for (int i = 0; i < 4; ++i) len_[i] = nlen[i];
+    len_enable_ = n_en;
+    len_halt_ = n_halt;
     return true;
 }
 

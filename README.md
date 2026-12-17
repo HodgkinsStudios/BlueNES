@@ -1,7 +1,5 @@
 # BLUENES
 
-Built with DeepSeek as the sole code author, with OpenAI’s Dot coordinating builds and tests.
-
 Clean-room C++17 NES emulator for Ubuntu. The project provides a headless
 `bluenes` command-line executable and an optional desktop `bluenes-gui`
 front end; both are built from the same `bluenes_core` library. Software
@@ -94,8 +92,8 @@ headless CLI accepts `--pad-frame`, `--dump-ppm`, `--dump-ram`, `--trace`,
 `--read-trace`, and related diagnostic flags; see `--help` for the current
 list.
 
-Game compatibility is incomplete. On the CP032 development build the
-AccuracyCoin ROM passes 87 of 147 tests; that number is specific to that
+Game compatibility is incomplete. On the CP033 development build the
+AccuracyCoin ROM passes 89 of 147 tests; that number is specific to that
 build and ROM and is not a general compatibility or accuracy claim.
 
-![AccuracyCoin CP029 results screen: 87 of 147 passed](assets/accuracycoin.png)
+![AccuracyCoin CP033 results screen: 89 of 147 passed](assets/accuracycoin.png)

@@ -23,6 +23,7 @@ endif()
 
 add_library(bluenes_core STATIC
   src/core.cpp
+  src/apu_channels.cpp
   src/cartridge.cpp
   src/bus.cpp
   src/controller.cpp
@@ -113,6 +114,7 @@ if(BLUENES_ENABLE_GUI)
     src/gui_main.cpp
     src/gui_hooks.cpp
     src/gamepad_sdl.cpp
+    src/audio_sink.cpp
     src/input_dialog.cpp
     src/input_config.cpp
   )
@@ -205,6 +207,7 @@ if(BLUENES_ENABLE_GUI)
     src/input_config.cpp
     src/input_dialog.cpp
     src/gamepad_sdl.cpp
+    src/audio_sink.cpp
   )
   target_link_libraries(bluenes_system_menu_test PRIVATE bluenes_core PkgConfig::GTK3 PkgConfig::SDL2)
   target_compile_options(bluenes_system_menu_test PRIVATE -Wall -Wextra -Wpedantic)
@@ -275,3 +278,36 @@ add_executable(bluenes_controller_strobe tests/controller_strobe_test.cpp)
 target_link_libraries(bluenes_controller_strobe PRIVATE bluenes_core)
 target_compile_options(bluenes_controller_strobe PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME bluenes_controller_strobe COMMAND bluenes_controller_strobe)
+
+add_executable(bluenes_apu_length tests/apu_length_test.cpp)
+target_link_libraries(bluenes_apu_length PRIVATE bluenes_core)
+target_compile_options(bluenes_apu_length PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME bluenes_apu_length COMMAND bluenes_apu_length)
+
+# Audio tests: build both executables and register both in CTest with no
+# arguments. The optional ROM-driven PCM mode of bluenes_apu_guest_pcm is
+# exercised manually (a ROM path is never passed by CTest).
+add_executable(bluenes_apu_channels tests/apu_channels_test.cpp)
+target_link_libraries(bluenes_apu_channels PRIVATE bluenes_core)
+target_compile_options(bluenes_apu_channels PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME bluenes_apu_channels COMMAND bluenes_apu_channels)
+
+add_executable(bluenes_apu_guest_pcm tests/apu_guest_pcm_test.cpp)
+target_link_libraries(bluenes_apu_guest_pcm PRIVATE bluenes_core)
+target_compile_options(bluenes_apu_guest_pcm PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME bluenes_apu_guest_pcm COMMAND bluenes_apu_guest_pcm)
+
+if(BLUENES_ENABLE_GUI)
+  add_executable(bluenes_audio_sink_dummy_test
+    tests/audio_sink_dummy_test.cpp
+    src/audio_sink.cpp
+  )
+  target_link_libraries(bluenes_audio_sink_dummy_test
+    PRIVATE bluenes_core PkgConfig::SDL2)
+  target_compile_options(bluenes_audio_sink_dummy_test
+    PRIVATE -Wall -Wextra -Wpedantic)
+  add_test(NAME bluenes_audio_sink_dummy_test
+           COMMAND bluenes_audio_sink_dummy_test)
+  set_tests_properties(bluenes_audio_sink_dummy_test PROPERTIES
+    ENVIRONMENT "SDL_AUDIODRIVER=dummy;SDL_VIDEODRIVER=dummy")
+endif()

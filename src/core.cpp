@@ -23,6 +23,12 @@ constexpr std::uint64_t kFc4IrqFirst = 29828;
 constexpr std::uint64_t kFc4IrqLast  = 29830;
 constexpr std::uint64_t kFc4End      = 29830;
 constexpr std::uint64_t kFc5End      = 37282;
+// APU length counter load table, indexed by bits 7-3 of $4003/$4007/$400B/
+// $400F. Standard NTSC table from the NESdev APU length counter page.
+constexpr std::uint8_t kLengthTable[32] = {
+    10, 254, 20,  2, 40,  4, 80,  6, 160,  8, 60, 10, 14, 12, 26, 14,
+    12,  16, 24, 18, 48, 20, 96, 22, 192, 24, 72, 26, 16, 28, 32, 30
+};
 
 }  // namespace
 
@@ -35,41 +41,35 @@ void Apu::reset() {
     pending_reset_ = false;
     reset_delay_ = 0;
     phase_ = 0;
+    for (int i = 0; i < 4; ++i) len_[i] = 0;
+    len_enable_ = 0;
+    len_halt_ = 0;
+    pulse1_ = PulseChannel{};
+    pulse2_ = PulseChannel{};
+    // Reset clears channel/mixer state but preserves the audio-enabled
+    // setting: a GUI that has already opened the audio device should not
+    // have to re-enable output on ROM reset.
+    mixer_.reset();
 }
 
 void Apu::tick() {
     ++cycles_;
-    // During a scheduled reset delay, the OLD active sequence keeps
-    // advancing. This matches the documented behavior that the frame
-    // counter does not stop while the reset settles.
-    if (pending_reset_) {
-        // The old phase still ticks; the "last" IRQ edge of a 4-step
-        // sequence that lands during the delay still asserts.
-        ++phase_;
-        if (!active_mode5_ &&
-            !irq_inhibit_ &&
-            phase_ >= kFc4IrqFirst && phase_ <= kFc4IrqLast) {
-            frame_irq_flag_ = true;
-        }
-        const std::uint64_t end = active_mode5_ ? kFc5End : kFc4End;
-        if (phase_ >= end) {
-            phase_ = 0;
-        }
-        if (reset_delay_ > 0) {
-            --reset_delay_;
-            if (reset_delay_ == 0) {
-                // Fire the pending reset: active mode becomes pending mode,
-                // phase restarts at 0, delay ends.
-                active_mode5_ = pending_mode5_;
-                pending_reset_ = false;
-                phase_ = 0;
-            }
-        }
-        return;
-    }
     ++phase_;
-    if (!active_mode5_ &&
-        !irq_inhibit_ &&
+    // Quarter-frame events. These are the clock points where the pulse
+    // envelope advances (7457, 14913, 22371, and 29829 in 4-step or 37281
+    // in 5-step). Half-frame length clocks are at 14913 and 29829/37281.
+    bool quarter_event = false;
+    if (phase_ == 7457u || phase_ == 14913u || phase_ == 22371u ||
+        (!active_mode5_ && phase_ == 29829u) ||
+        ( active_mode5_ && phase_ == 37281u)) {
+        quarter_event = true;
+    }
+    bool half_event = false;
+    if (phase_ == 14913u) half_event = true;
+    if (!active_mode5_ && phase_ == 29829u) half_event = true;
+    if ( active_mode5_ && phase_ == 37281u) half_event = true;
+
+    if (!active_mode5_ && !irq_inhibit_ &&
         phase_ >= kFc4IrqFirst && phase_ <= kFc4IrqLast) {
         frame_irq_flag_ = true;
     }
@@ -77,6 +77,130 @@ void Apu::tick() {
     if (phase_ >= end) {
         phase_ = 0;
     }
+
+    if (pending_reset_) {
+        if (reset_delay_ > 0) {
+            --reset_delay_;
+            if (reset_delay_ == 0) {
+                active_mode5_ = pending_mode5_;
+                pending_reset_ = false;
+                phase_ = 0;
+                if (active_mode5_) {
+                    half_event = true;
+                    quarter_event = true;
+                }
+            }
+        } else {
+            active_mode5_ = pending_mode5_;
+            pending_reset_ = false;
+            phase_ = 0;
+            if (active_mode5_) {
+                half_event = true;
+                quarter_event = true;
+            }
+        }
+    }
+
+    if (half_event) {
+        apu_length_half_clock();
+    }
+    // Keep pulse length gates in sync with the shared length counters. The
+    // pulse module does not own length; `active` is derived from len_[n].
+    pulse1_.active = (len_[0] != 0);
+    pulse2_.active = (len_[1] != 0);
+
+    if (quarter_event) {
+        mixer_.quarter_frame(pulse1_, pulse2_);
+    }
+    // Per-CPU-cycle sequencer/timer advance, and (when output is enabled)
+    // PCM accumulator and ring write. Mixer gates emission on its own
+    // output_enabled_ flag; guest state always advances.
+    mixer_.tick(pulse1_, pulse2_);
+}
+
+void Apu::apu_length_half_clock() {
+    for (int i = 0; i < 4; ++i) {
+        if (len_halt_ & (1u << i)) continue;
+        if (len_[i] > 0) --len_[i];
+    }
+}
+
+void Apu::write_audio_register(std::uint16_t address, std::uint8_t value) {
+    switch (address) {
+        case 0x4000:  // pulse 1 control
+            if (value & 0x20) len_halt_ |= 0x01; else len_halt_ &= ~0x01;
+            pulse1_.duty = static_cast<std::uint8_t>((value >> 6) & 0x03);
+            pulse1_.length_halt = (value & 0x20) != 0;
+            pulse1_.const_volume = (value & 0x10) != 0;
+            pulse1_.volume = static_cast<std::uint8_t>(value & 0x0F);
+            pulse1_.env_loop = (value & 0x20) != 0;
+            break;
+        case 0x4001:  // pulse 1 sweep: stored, not applied in A1
+            break;
+        case 0x4002:  // pulse 1 timer low
+            pulse1_.period = static_cast<std::uint16_t>(
+                (pulse1_.period & 0x0700u) | value);
+            break;
+        case 0x4003:  // pulse 1 length load + timer high + envelope restart
+            if (len_enable_ & 0x01) len_[0] = kLengthTable[(value >> 3) & 0x1F];
+            pulse1_.period = static_cast<std::uint16_t>(
+                (pulse1_.period & 0x00FFu) | ((value & 0x07u) << 8));
+            pulse1_.env_start = true;
+            pulse1_.phase = 0;  // duty sequencer phase reset on length load
+            break;
+        case 0x4004:  // pulse 2 control
+            if (value & 0x20) len_halt_ |= 0x02; else len_halt_ &= ~0x02;
+            pulse2_.duty = static_cast<std::uint8_t>((value >> 6) & 0x03);
+            pulse2_.length_halt = (value & 0x20) != 0;
+            pulse2_.const_volume = (value & 0x10) != 0;
+            pulse2_.volume = static_cast<std::uint8_t>(value & 0x0F);
+            pulse2_.env_loop = (value & 0x20) != 0;
+            break;
+        case 0x4005:  // pulse 2 sweep: stored, not applied in A1
+            break;
+        case 0x4006:  // pulse 2 timer low
+            pulse2_.period = static_cast<std::uint16_t>(
+                (pulse2_.period & 0x0700u) | value);
+            break;
+        case 0x4007:  // pulse 2 length load + timer high + envelope restart
+            if (len_enable_ & 0x02) len_[1] = kLengthTable[(value >> 3) & 0x1F];
+            pulse2_.period = static_cast<std::uint16_t>(
+                (pulse2_.period & 0x00FFu) | ((value & 0x07u) << 8));
+            pulse2_.env_start = true;
+            pulse2_.phase = 0;
+            break;
+        case 0x4008:  // triangle linear counter halt bit only
+            if (value & 0x80) len_halt_ |= 0x04; else len_halt_ &= ~0x04;
+            break;
+        case 0x400B:  // triangle length load
+            if (len_enable_ & 0x04) len_[2] = kLengthTable[(value >> 3) & 0x1F];
+            break;
+        case 0x400C:  // noise control: halt bit only
+            if (value & 0x20) len_halt_ |= 0x08; else len_halt_ &= ~0x08;
+            break;
+        case 0x400F:  // noise length load
+            if (len_enable_ & 0x08) len_[3] = kLengthTable[(value >> 3) & 0x1F];
+            break;
+        case 0x4015: {
+            const std::uint8_t old_en = len_enable_;
+            const std::uint8_t new_en = static_cast<std::uint8_t>(value & 0x0F);
+            for (int i = 0; i < 4; ++i) {
+                const bool was = (old_en & (1u << i)) != 0;
+                const bool now = (new_en & (1u << i)) != 0;
+                if (was && !now) len_[i] = 0;
+            }
+            len_enable_ = new_en;
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+void Apu::enable_audio(bool on) { mixer_.enable_output(on); }
+bool Apu::audio_enabled() const { return mixer_.output_enabled(); }
+int Apu::drain_audio(std::int16_t* out, int max_samples) {
+    return mixer_.drain(out, max_samples);
 }
 
 void Apu::write_4017(std::uint8_t value) {
@@ -100,6 +224,11 @@ void Apu::write_4017(std::uint8_t value) {
 
 std::uint8_t Apu::read_4015() {
     std::uint8_t v = 0;
+    // Bits 0-3: length counter active (counter > 0) for each channel.
+    for (int i = 0; i < 4; ++i) {
+        if (len_[i] > 0) v |= static_cast<std::uint8_t>(1u << i);
+    }
+    // Bit 6: frame IRQ flag, cleared on this read (ack).
     if (frame_irq_flag_) v |= 0x40;
     frame_irq_flag_ = false;
     return v;
@@ -141,6 +270,13 @@ Core::Core() : ppu_(cartridge_), bus_(cartridge_, controller_, ppu_, &dma_), bat
                 apu_.write_4017(v);
                 bus_.write(a, v);   // ignored by Bus, but drives the open-bus latch
                 return;
+            }
+            // Audio registers: let the APU update its own state (length
+            // counters, halt bits) before the bus sees the write; the bus
+            // write is not skipped, so open-bus latch and any other Bus
+            // behavior still happen.
+            if ((a >= 0x4000 && a <= 0x4013) || a == 0x4015) {
+                apu_.write_audio_register(a, v);
             }
             bus_.write(a, v);
         });
@@ -396,5 +532,10 @@ Ppu& Core::ppu() { return ppu_; }
 const Ppu& Core::ppu() const { return ppu_; }
 Dma& Core::dma() { return dma_; }
 const Dma& Core::dma() const { return dma_; }
+void Core::enable_audio(bool on) { apu_.enable_audio(on); }
+bool Core::audio_enabled() const { return apu_.audio_enabled(); }
+int Core::drain_audio(std::int16_t* out, int max_samples) {
+    return apu_.drain_audio(out, max_samples);
+}
 
 }  // namespace bluenes

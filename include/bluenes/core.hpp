@@ -14,6 +14,7 @@
 #include "bluenes/ppu.hpp"
 #include "bluenes/battery_store.hpp"
 #include "bluenes/save_state_file.hpp"
+#include "bluenes/apu_channels.hpp"
 
 namespace bluenes {
 
@@ -30,6 +31,16 @@ public:
     // $4017 write: bit 7 mode (0 = 4-step, 1 = 5-step), bit 6 IRQ inhibit.
     // $4015 read: bit 6 reports the frame IRQ flag; read clears it.
     void write_4017(std::uint8_t value);
+    // Audio register writes ($4000-$4003, $4004-$4007, $4008-$400B,
+    // $400C-$400F, $4015). Only the length-counter state is modeled in this
+    // pass; envelope/sweep/period/linear-counter and audio output are not.
+    void write_audio_register(std::uint16_t address, std::uint8_t value);
+    // Audio output toggle and PCM drain for the GUI. When disabled (default),
+    // PulseMixer::tick still advances channel state but emits nothing and
+    // does not write to the ring; guest timing is unaffected.
+    void enable_audio(bool on);
+    bool audio_enabled() const;
+    int drain_audio(std::int16_t* out, int max_samples);
     std::uint8_t read_4015();
     bool frame_irq() const;
 
@@ -47,7 +58,22 @@ private:
                                     // or by a $4017 write with inhibit set)
     bool pending_reset_ = false;    // a mode-change reset is scheduled
     std::uint8_t reset_delay_ = 0;  // cycles remaining in the 3/4-cycle delay
-    std::uint64_t phase_ = 0;       // CPU cycles since the active sequence began
+    std::uint64_t phase_ = 0;
+    // Length counters: four channels in order pulse1, pulse2, triangle, noise.
+    // Each counter holds the 8-bit length value; bit in len_enable_ gates
+    // whether writes to $4003/$4007/$400B/$400F load the counter and whether
+    // $4015 bit n reports it; bit in len_halt_ freezes decrement.
+    // Half-frame length clock: decrement every non-halted counter that is
+    // non-zero. Called by tick() at the half-frame phase points.
+    void apu_length_half_clock();
+    std::uint8_t len_[4] = {0, 0, 0, 0};
+    std::uint8_t len_enable_ = 0;   // bits 0..3 -> channels
+    std::uint8_t len_halt_ = 0;     // bits 0..3 -> channels (halt flag)       // CPU cycles since the active sequence began
+    // Pulse channels and mixer (audio stage A1). Triangle/noise/sweep/DMC
+    // not implemented yet; length gating uses len_[0] and len_[1].
+    PulseChannel pulse1_;
+    PulseChannel pulse2_;
+    PulseMixer  mixer_;
 };
 
 class Core {
@@ -98,6 +124,12 @@ public:
     Ppu& ppu();
     const Ppu& ppu() const;
     Dma& dma();
+    // Audio controls for the GUI. Off by default; headless does not call
+    // these and pays no audio cost. enable_audio(true) opens the mixer's
+    // PCM path; drain_audio pulls up to `max_samples` from the ring.
+    void enable_audio(bool on);
+    bool audio_enabled() const;
+    int drain_audio(std::int16_t* out, int max_samples);
     bool enable_trace(const char* path, bool verbose = false);
     void disable_trace();
     const Dma& dma() const;

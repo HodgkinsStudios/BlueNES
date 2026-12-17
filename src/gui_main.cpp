@@ -1,4 +1,6 @@
 #include <gtk/gtk.h>
+#include <SDL.h>
+#include "bluenes/audio_sink.hpp"
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -30,6 +32,8 @@ struct App {
     bool gamepad_input_ok = false;
     bool gamepad_gate_was_enabled = false;
     int state_slot = 1;
+    bluenes::AudioSink audio_sink;
+    bool audio_paused = false;   // tracks the modal-pause transition
 };
 
 void set_status(App* app, const std::string& msg) {
@@ -111,6 +115,8 @@ void do_open(App* app) {
         return;  // prior ROM preserved by Core::load_rom_file
     }
     app->core.reset();
+    app->audio_sink.clear_queue();
+    app->core.enable_audio(app->audio_sink.is_open());
     app->rom_loaded = true;
     set_status(app, std::string("loaded: ") + path);
 }
@@ -119,6 +125,8 @@ void do_reset(App* app) {
     if (!app->rom_loaded) { set_status(app, "reset: no ROM loaded"); return; }
     bluenes::release_input(app->input, app->core);
     app->core.reset();
+    app->audio_sink.clear_queue();
+    app->core.enable_audio(app->audio_sink.is_open());
     set_status(app, "reset");
 }
 
@@ -180,6 +188,7 @@ void do_system_load(App* app) {
         set_status(app, std::string("load state failed: ") + err);
         return;
     }
+    app->audio_sink.clear_queue();
     gtk_widget_queue_draw(app->canvas);
     set_status(app, "state loaded from slot " + std::to_string(app->state_slot));
 }
@@ -236,7 +245,20 @@ gboolean on_tick(gpointer user_data) {
 
     if (app->paused || !app->rom_loaded) {
         app->next_frame_us = 0;
+        // Pause the audio device and clear its queue once on the transition
+        // into pause / no-ROM; resume clears the queue again to avoid
+        // playing stale samples when the modal closes.
+        if (!app->audio_paused) {
+            app->audio_sink.set_paused(true);
+            app->audio_sink.clear_queue();
+            app->audio_paused = true;
+        }
         return TRUE;
+    }
+    if (app->audio_paused) {
+        app->audio_sink.clear_queue();
+        app->audio_sink.set_paused(false);
+        app->audio_paused = false;
     }
 
     constexpr gint64 kPeriodUs = 16667;
@@ -257,6 +279,16 @@ gboolean on_tick(gpointer user_data) {
     while (app->next_frame_us <= now_us && frames_run < 2) {
         app->core.set_pad_mask(app->input.arbiter.current_pad_mask());
         app->core.run_frame();
+        // Drain the PCM produced by this frame and queue it. Bounded by
+        // the mixer's ring (4096 samples); the drain is non-blocking. No
+        // guest progression: the sink only consumes already-rendered PCM.
+        if (app->audio_sink.is_open() && app->core.audio_enabled()) {
+            std::int16_t pcm[4096];
+            int n;
+            while ((n = app->core.drain_audio(pcm, 4096)) > 0) {
+                app->audio_sink.queue(pcm, n);
+            }
+        }
         app->next_frame_us += kPeriodUs;
         ++frames_run;
     }
@@ -483,6 +515,13 @@ int main(int argc, char** argv) {
     gtk_box_pack_start(GTK_BOX(vbox), app.canvas, TRUE, TRUE, 0);
 
     app.status = gtk_label_new("no ROM loaded");
+    // Open the SDL audio sink once, independently of the gamepad path.
+    // A failure here is surfaced but gameplay continues silently.
+    if (!app.audio_sink.open()) {
+        std::fprintf(stderr,
+                     "bluenes-gui: audio sink unavailable: %s\n",
+                     app.audio_sink.last_error());
+    }
     gtk_label_set_xalign(GTK_LABEL(app.status), 0.0f);
     gtk_box_pack_start(GTK_BOX(vbox), app.status, FALSE, FALSE, 4);
 
