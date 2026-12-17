@@ -18,7 +18,11 @@ struct App {
     GtkWidget* canvas = nullptr;
     GtkWidget* status = nullptr;
     bool rom_loaded = false;
-    gulong last_frame_us = 0;
+    // Absolute monotonic deadline (microseconds) for the next emulated frame.
+    // 0 means "not primed"; on the next tick the deadline is initialised to
+    // now + period. Preserves the exact 16667 us period across ticks,
+    // independent of the GTK timer's own quantization.
+    gint64 next_frame_us = 0;
     bluenes::GuiInput input;
     bool paused = false;
     bluenes::AppInputView input_view;
@@ -230,13 +234,34 @@ gboolean on_tick(gpointer user_data) {
     }
     poll_state_action_edges(app);
 
-    if (app->paused || !app->rom_loaded) return TRUE;
-    const gulong now_us = g_get_monotonic_time();
-    constexpr gulong kPeriodUs = 16667;
-    if (app->last_frame_us == 0 || now_us - app->last_frame_us >= kPeriodUs) {
+    if (app->paused || !app->rom_loaded) {
+        app->next_frame_us = 0;
+        return TRUE;
+    }
+
+    constexpr gint64 kPeriodUs = 16667;
+    const gint64 now_us = g_get_monotonic_time();
+
+    if (app->next_frame_us == 0) {
+        app->next_frame_us = now_us + kPeriodUs;
+        return TRUE;
+    }
+
+    const gint64 backlog = now_us - app->next_frame_us;
+    if (backlog > 2 * kPeriodUs) {
+        app->next_frame_us = now_us + kPeriodUs;
+        return TRUE;
+    }
+
+    int frames_run = 0;
+    while (app->next_frame_us <= now_us && frames_run < 2) {
         app->core.set_pad_mask(app->input.arbiter.current_pad_mask());
         app->core.run_frame();
-        app->last_frame_us = now_us;
+        app->next_frame_us += kPeriodUs;
+        ++frames_run;
+    }
+
+    if (frames_run > 0) {
         gtk_widget_queue_draw(app->canvas);
     }
     return TRUE;
