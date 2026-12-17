@@ -270,3 +270,8 @@ add_executable(bluenes_bus_open_bus tests/bus_open_bus_test.cpp)
 target_link_libraries(bluenes_bus_open_bus PRIVATE bluenes_core)
 target_compile_options(bluenes_bus_open_bus PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME bluenes_bus_open_bus COMMAND bluenes_bus_open_bus)
+
+add_executable(bluenes_controller_strobe tests/controller_strobe_test.cpp)
+target_link_libraries(bluenes_controller_strobe PRIVATE bluenes_core)
+target_compile_options(bluenes_controller_strobe PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME bluenes_controller_strobe COMMAND bluenes_controller_strobe)

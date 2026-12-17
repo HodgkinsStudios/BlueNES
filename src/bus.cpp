@@ -110,9 +110,12 @@ void Bus::write(std::uint16_t address, std::uint8_t value) {
         return;
     }
     if (address == 0x4016) {
-        if (value & 0x01) {
-            controller_.latch();
-        }
+        // $4016 write bit 0 drives the strobe. Any write of bit 0 clear or
+        // set is a strobe transition; the controller captures on the falling
+        // edge and reads live A while high. Direct latch() is not called by
+        // the bus; the strobe model subsumes the old "any set bit 0 latches"
+        // behavior at the logical level.
+        controller_.set_strobe((value & 0x01) != 0);
         return;
     }
     if (address >= 0x6000 && address < 0x8000) {

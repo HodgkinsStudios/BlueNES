@@ -94,8 +94,8 @@ headless CLI accepts `--pad-frame`, `--dump-ppm`, `--dump-ram`, `--trace`,
 `--read-trace`, and related diagnostic flags; see `--help` for the current
 list.
 
-Game compatibility is incomplete. On the CP029 development build the
-AccuracyCoin ROM passes 86 of 147 tests; that number is specific to that
+Game compatibility is incomplete. On the CP030 development build the
+AccuracyCoin ROM passes 87 of 147 tests; that number is specific to that
 build and ROM and is not a general compatibility or accuracy claim.
 
-![AccuracyCoin CP029 results screen: 86 of 147 passed](assets/accuracycoin.png)
+![AccuracyCoin CP029 results screen: 87 of 147 passed](assets/accuracycoin.png)

@@ -39,6 +39,13 @@ public:
 
     // Latch the current button state into the shift register.
     void latch();
+    // Hardware strobe ($4016 write bit 0). While high the shift register
+    // continuously reflects the live button state and reads do not consume
+    // bits; a high->low transition captures the current buttons into the
+    // shift register for the next eight reads. The direct latch() interface
+    // remains as a one-shot capture regardless of strobe state.
+    void set_strobe(bool high);
+    bool strobe() const;
 
     // Read the next bit from the shift register. After eight reads the
     // register returns 1s (standard NES controller behavior).
