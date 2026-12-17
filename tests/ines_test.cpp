@@ -103,6 +103,83 @@ void test_parse_rejects_truncated() {
     check(!bluenes::parse_ines(bytes, image, &err), "truncated image rejected");
 }
 
+void test_nes2_nrom_sizes_and_ram() {
+    auto rom = make_ines(2, 1, true, 0x20, 0x80, 0x08);
+    rom[10] = 5;  // Volatile 2 KiB PRG RAM.
+    bluenes::RomImage image;
+    bluenes::Cartridge cart;
+    std::string err;
+    check(bluenes::parse_ines(rom, image, &err), "NES 2.0 NROM linear sizes");
+    check(image.prg_rom.size() == 32768 && image.chr_rom.size() == 8192,
+          "NES 2.0 linear PRG and CHR sizes decode");
+    check(image.prg_ram_bytes == 2048 && !image.has_battery,
+          "NES 2.0 declares volatile PRG RAM");
+    check(cart.load_rom(rom, &err), "NES 2.0 NROM loads into cartridge");
+    cart.prg_ram_write(0x6007, 0x5A);
+    check(cart.prg_ram_read(0x6807) == 0x5A, "2 KiB RAM mirrors in PRG window");
+    check(cart.chr_read(0x0000) == 0x80, "NES 2.0 NROM CHR data routed");
+
+    rom[4] = 15 << 2;
+    rom[5] = 13 << 2;
+    rom[9] = 0xFF;
+    check(bluenes::parse_ines(rom, image, &err), "NES 2.0 exponent ROM sizes decode");
+    check(image.prg_rom.size() == 32768 && image.chr_rom.size() == 8192,
+          "NES 2.0 exponent sizes match linear sizes");
+    rom.pop_back();
+    check(!bluenes::parse_ines(rom, image, &err) && err.find("CHR bytes") != std::string::npos,
+          "NES 2.0 rejects truncated CHR data");
+}
+
+void test_nes2_mmc1_ram_configuration() {
+    auto rom = make_ines(4, 0, false, 0x12, 0, 0x08);
+    rom[6] = 0x10;
+    rom[11] = 7;  // 8 KiB of volatile CHR RAM.
+    rom[12] = 2;  // Multi-region image can run at NTSC.
+    bluenes::Cartridge cart;
+    std::string err;
+    check(cart.load_rom(rom, &err), "NES 2.0 MMC1 with CHR RAM loads");
+    check(cart.mapper() == 1 && cart.chr_is_ram() && !cart.has_prg_ram(),
+          "NES 2.0 does not invent unlisted MMC1 PRG RAM");
+    cart.chr_write(0x04D2, 0x19);
+    check(cart.chr_read(0x04D2) == 0x19, "NES 2.0 MMC1 CHR RAM writable");
+
+    rom[6] |= 2;
+    rom[10] = 0x70;  // 8 KiB of battery-backed PRG RAM.
+    check(cart.load_rom(rom, &err), "NES 2.0 MMC1 with PRG NVRAM loads");
+    check(cart.has_battery() && cart.battery_ram().size() == 8192,
+          "NES 2.0 uses existing persistence storage for PRG NVRAM");
+    cart.prg_ram_write(0x7FFF, 0x37);
+    check(cart.prg_ram_read(0x7FFF) == 0x37, "NES 2.0 MMC1 NVRAM mapped");
+}
+
+void test_nes2_rejects_unsupported_or_overflowed_headers() {
+    const auto base = make_ines(1, 1, false, 0, 0, 0x08);
+    bluenes::RomImage image;
+    std::string err;
+    auto rom = base;
+    rom[8] = 1;
+    check(!bluenes::parse_ines(rom, image, &err) && err.find("256") != std::string::npos,
+          "NES 2.0 extended mapper number does not alias mapper 0");
+    rom[8] = 0x10;
+    check(!bluenes::parse_ines(rom, image, &err) && err.find("submapper") != std::string::npos,
+          "NES 2.0 rejects an unimplemented submapper");
+    rom = base;
+    rom[9] = 1;
+    check(!bluenes::parse_ines(rom, image, &err) && err.find("geometry") != std::string::npos,
+          "NES 2.0 PRG size MSB does not alias a small ROM");
+    rom[9] = 0x0F;
+    rom[4] = 0xFF;
+    check(!bluenes::parse_ines(rom, image, &err) && err.find("overflow") != std::string::npos,
+          "NES 2.0 rejects overflowing exponent sizes");
+    rom = base;
+    rom[12] = 1;
+    check(!bluenes::parse_ines(rom, image, &err), "PAL-only NES 2.0 rejected");
+    rom = base;
+    rom[5] = 0;
+    rom.resize(16 + 16384);
+    check(!bluenes::parse_ines(rom, image, &err), "NES 2.0 must declare CHR RAM explicitly");
+}
+
 void test_cartridge_32k_mapping() {
     auto bytes = make_ines(2, 1, false, 0x00, 0x80);
     bluenes::Cartridge cart;
@@ -223,6 +300,9 @@ int main() {
     test_parse_accepts_nrom_32k_prg();
     test_parse_accepts_nrom_16k_prg_chr_ram();
     test_parse_rejects_truncated();
+    test_nes2_nrom_sizes_and_ram();
+    test_nes2_mmc1_ram_configuration();
+    test_nes2_rejects_unsupported_or_overflowed_headers();
     test_cartridge_32k_mapping();
     test_cartridge_16k_mirroring();
     test_bus_cpu_ram_mirroring();

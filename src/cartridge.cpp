@@ -54,11 +54,8 @@ bool Cartridge::load_rom(const std::vector<std::uint8_t>& ines_bytes,
         chr_ = std::move(image.chr_rom);
     }
 
-    if (mapper_ == 1) {
-        // MMC1 owns an 8 KiB PRG RAM window at $6000-$7FFF.
-        prg_ram_.assign(8u * 1024u, 0);
-        mmc1_.reset();
-    }
+    prg_ram_.assign(image.prg_ram_bytes, 0);
+    if (mapper_ == 1) mmc1_.reset();
 
     loaded_ = true;
     return true;
@@ -124,20 +121,18 @@ void Cartridge::write_prg(std::uint16_t cpu_address, std::uint8_t value) {
 
 std::uint8_t Cartridge::prg_ram_read(std::uint16_t cpu_address) const {
     if (!loaded_) return 0;
-    if (mapper_ != 1) return 0;
-    if (!mmc1_.wram_enabled()) return 0;
+    if (mapper_ == 1 && !mmc1_.wram_enabled()) return 0;
     if (cpu_address < 0x6000 || cpu_address > 0x7FFF) return 0;
     if (prg_ram_.empty()) return 0;
-    return prg_ram_[static_cast<std::size_t>(cpu_address - 0x6000)];
+    return prg_ram_[static_cast<std::size_t>(cpu_address - 0x6000) & (prg_ram_.size() - 1)];
 }
 
 void Cartridge::prg_ram_write(std::uint16_t cpu_address, std::uint8_t value) {
     if (!loaded_) return;
-    if (mapper_ != 1) return;
-    if (!mmc1_.wram_enabled()) return;
+    if (mapper_ == 1 && !mmc1_.wram_enabled()) return;
     if (cpu_address < 0x6000 || cpu_address > 0x7FFF) return;
     if (prg_ram_.empty()) return;
-    prg_ram_[static_cast<std::size_t>(cpu_address - 0x6000)] = value;
+    prg_ram_[static_cast<std::size_t>(cpu_address - 0x6000) & (prg_ram_.size() - 1)] = value;
 }
 
 bool Cartridge::has_battery() const { return has_battery_; }

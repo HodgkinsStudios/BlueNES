@@ -23,7 +23,7 @@ public:
     void reset();
     void unload();
 
-    // Load from an already-parsed iNES image. Fails if the image is not
+    // Load an iNES 1.0 or NES 2.0 image. Fails if the image is not
     // mapper 0 or mapper 1, or is otherwise unsupported.
     bool load_rom(const std::vector<std::uint8_t>& ines_bytes,
                   std::string* error);
@@ -39,8 +39,8 @@ public:
     // register; mapper 0 ignores it (NROM has no writable PRG space).
     void write_prg(std::uint16_t cpu_address, std::uint8_t value);
 
-    // CPU $6000-$7FFF PRG RAM. Present for mapper 1 (8 KiB) and absent for
-    // mapper 0 in this pass. Mapper 1 honors the WRAM chip-enable bit; when
+    // CPU $6000-$7FFF PRG RAM, when the loaded board provides it.
+    // Mapper 1 honors the WRAM chip-enable bit; when
     // disabled, reads return 0 and writes are dropped.
     std::uint8_t prg_ram_read(std::uint16_t cpu_address) const;
     void prg_ram_write(std::uint16_t cpu_address, std::uint8_t value);
@@ -91,7 +91,7 @@ private:
 
     std::vector<std::uint8_t> prg_;
     std::vector<std::uint8_t> chr_;
-    // 8 KiB PRG RAM for mappers that provide it (MMC1 in this pass).
+    // PRG RAM or PRG NVRAM; nonempty sizes are powers of two.
     std::vector<std::uint8_t> prg_ram_;
 
     Mmc1 mmc1_;

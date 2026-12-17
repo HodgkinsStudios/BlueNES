@@ -22,7 +22,7 @@ void print_usage(std::ostream& out) {
         << "  --version          Show version and exit\n"
         << "  --frames N         Run N headless PPU frames (CPU steps in loop)\n"
         << "  --cycles N         Run N CPU cycles (or until CPU halts)\n"
-        << "  --rom PATH         Load an iNES 1.0 mapper 0 (NROM) image\n"
+        << "  --rom PATH         Load iNES 1.0 or NES 2.0 (NROM/MMC1)\n"
         << "  --info             Print loaded cartridge info and exit\n"
         << "  --dump-ppm PATH    After stepping, write the framebuffer as PPM\n"
         << "  --trace PATH       Write a bounded PPU/CPU diagnostic trace\n"

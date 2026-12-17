@@ -78,10 +78,11 @@ Headless CLI (`BLUENES_ENABLE_GUI=OFF`):
 If you built directly with CMake, the executables live in the build directory
 you configured (for example `build/bluenes` and `build-gui/bluenes-gui`).
 
-The iNES 1.0 loader currently accepts mapper 0 (NROM) and mapper 1 (MMC1)
-only. Other mappers, including the MMC3 and MMC2 families used by games such
-as Super Mario Bros. 3 and Punch-Out!!, are not supported yet and are
-rejected at load with an explicit error.
+The ROM loader accepts **iNES 1.0** and **NES 2.0** images for mapper 0
+(NROM) and mapper 1 (MMC1). NES 2.0 support covers standard NES/Famicom,
+NTSC-compatible, submapper 0 cartridges with supported ROM/RAM layouts.
+Other mappers, nonzero submappers, and unsupported console, timing, or
+memory configurations are rejected at load.
 
 The desktop GUI provides a native File > Open NES ROM dialog, keyboard and
 gamepad remapping (including gamepad hotplug), battery-backed cartridge save
