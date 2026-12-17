@@ -1,0 +1,296 @@
+#include "bluenes/save_state_io.hpp"
+#include "bluenes/cpu.hpp"
+#include "bluenes/controller.hpp"
+#include "bluenes/dma.hpp"
+#include "bluenes/bus.hpp"
+#include "bluenes/core.hpp"
+
+#include <string>
+
+namespace bluenes {
+
+namespace {
+
+constexpr std::size_t kMaxHaltDetail = 64;
+
+bool write_bool(ByteWriter& w, bool v) {
+    w.u8(v ? 1 : 0);
+    return true;
+}
+bool read_bool(ByteReader& r, bool& out, std::string* err, const char* what) {
+    const std::uint8_t b = r.u8();
+    if (!r.ok() || b > 1) {
+        if (err) *err = std::string("bad bool for ") + what;
+        return false;
+    }
+    out = (b != 0);
+    return true;
+}
+
+}  // namespace
+
+// --- Cpu -------------------------------------------------------------------
+
+bool Cpu::serialize(ByteWriter& w) const {
+    w.u8(r_.a); w.u8(r_.x); w.u8(r_.y); w.u8(r_.s); w.u8(r_.p);
+    w.u16(r_.pc);
+    w.u64(cycles_);
+    std::uint8_t flags = 0;
+    if (nmi_line_)    flags |= 0x01;
+    if (irq_line_)    flags |= 0x02;
+    if (nmi_prev_)    flags |= 0x04;
+    if (nmi_pending_) flags |= 0x08;
+    if (halted_)      flags |= 0x10;
+    w.u8(flags);
+    w.u8(static_cast<std::uint8_t>(halt_reason_));
+    const std::size_t n = halt_detail_.size();
+    if (n > kMaxHaltDetail) {
+        // Serialize cannot encode an oversized detail; caller should not
+        // have one, but if it does, write the truncated length so the load
+        // side rejects. This path is a defensive marker, not a normal one.
+        w.u8(static_cast<std::uint8_t>(kMaxHaltDetail + 1));
+        return false;
+    }
+    w.u8(static_cast<std::uint8_t>(n));
+    if (n) w.bytes(halt_detail_.data(), n);
+    return true;
+}
+
+bool Cpu::deserialize(ByteReader& r, std::string* error) {
+    Registers nr;
+    nr.a = r.u8(); nr.x = r.u8(); nr.y = r.u8(); nr.s = r.u8(); nr.p = r.u8();
+    nr.pc = r.u16();
+    const std::uint64_t ncycles = r.u64();
+    const std::uint8_t flags = r.u8();
+    const std::uint8_t reason = r.u8();
+    const std::uint8_t nlen = r.u8();
+    if (!r.ok()) { if (error) *error = "cpu: truncated"; return false; }
+    if (flags & 0xE0) { if (error) *error = "cpu: reserved flag bits set"; return false; }
+    if (reason > 2) { if (error) *error = "cpu: bad halt reason"; return false; }
+    if (nlen > kMaxHaltDetail) { if (error) *error = "cpu: halt detail too long"; return false; }
+    std::string ndetail;
+    if (nlen) {
+        ndetail.resize(nlen);
+        if (!r.bytes(&ndetail[0], nlen)) {
+            if (error) *error = "cpu: truncated halt detail";
+            return false;
+        }
+    }
+    // All validated; commit.
+    r_ = nr;
+    cycles_ = ncycles;
+    nmi_line_    = (flags & 0x01) != 0;
+    irq_line_    = (flags & 0x02) != 0;
+    nmi_prev_    = (flags & 0x04) != 0;
+    nmi_pending_ = (flags & 0x08) != 0;
+    halted_      = (flags & 0x10) != 0;
+    halt_reason_ = static_cast<Halt>(reason);
+    halt_detail_ = std::move(ndetail);
+    // read_, write_, rmw_second_write_callback_ intentionally not touched.
+    return true;
+}
+
+// --- Controller -------------------------------------------------------------
+
+bool Controller::serialize(ByteWriter& w) const {
+    w.u8(buttons_);
+    w.u8(shift_);
+    w.u8(strobe_ ? 1 : 0);
+    w.i32(reads_remaining_);
+    return true;
+}
+
+bool Controller::deserialize(ByteReader& r, std::string* error) {
+    const std::uint8_t btn = r.u8();
+    const std::uint8_t sh = r.u8();
+    bool stb = false;
+    if (!read_bool(r, stb, error, "controller strobe")) return false;
+    const std::int32_t rr = r.i32();
+    if (!r.ok()) { if (error) *error = "controller: truncated"; return false; }
+    if (rr < -1 || rr > 8) { if (error) *error = "controller: reads_remaining out of range"; return false; }
+    buttons_ = btn;
+    shift_ = sh;
+    strobe_ = stb;
+    reads_remaining_ = rr;
+    return true;
+}
+
+// --- Dma --------------------------------------------------------------------
+
+bool Dma::serialize(ByteWriter& w) const {
+    w.u8(active_ ? 1 : 0);
+    w.u8(page_);
+    w.u64(remaining_);
+    w.u8(transferred_ ? 1 : 0);
+    return true;
+}
+
+bool Dma::deserialize(ByteReader& r, std::string* error) {
+    bool act = false;
+    if (!read_bool(r, act, error, "dma active")) return false;
+    const std::uint8_t pg = r.u8();
+    const std::uint64_t rem = r.u64();
+    bool xfer = false;
+    if (!read_bool(r, xfer, error, "dma transferred")) return false;
+    if (!r.ok()) { if (error) *error = "dma: truncated"; return false; }
+    // Consistency guard: an active DMA has 1..514 cycles remaining and is
+    // never yet transferred; a completed DMA has 0 remaining and is
+    // transferred; an inactive, not-yet-run DMA has 0 remaining and is not
+    // transferred. Any other combination is rejected before commit.
+    if (act) {
+        if (xfer) {
+            if (error) *error = "dma: active DMA marked transferred";
+            return false;
+        }
+        if (rem < 1 || rem > 514) {
+            if (error) *error = "dma: active DMA remaining out of range";
+            return false;
+        }
+    } else {
+        if (rem != 0) {
+            if (error) *error = "dma: inactive DMA has nonzero remaining";
+            return false;
+        }
+        // xfer may be true (completed) or false (never started); both valid.
+    }
+    active_ = act;
+    page_ = pg;
+    remaining_ = rem;
+    transferred_ = xfer;
+    return true;
+}
+
+// --- Apu --------------------------------------------------------------------
+
+bool Apu::serialize(ByteWriter& w) const {
+    w.u64(cycles_);
+    // Strict tagged tail for frame counter state. Legacy payloads are
+    // exactly the u64 cycles_ above and decode with defaults.
+    w.u8('A'); w.u8('F'); w.u8('C'); w.u8('1');
+    w.u8(active_mode5_    ? 1 : 0);
+    w.u8(pending_mode5_   ? 1 : 0);
+    w.u8(irq_inhibit_     ? 1 : 0);
+    w.u8(frame_irq_flag_  ? 1 : 0);
+    w.u8(pending_reset_   ? 1 : 0);
+    w.u8(reset_delay_);
+    w.u64(phase_);
+    return true;
+}
+
+bool Apu::deserialize(ByteReader& r, std::string* error) {
+    const std::uint64_t c = r.u64();
+    if (!r.ok()) { if (error) *error = "apu: truncated"; return false; }
+    // Legacy exact payload (u64 cycles_ only): accept with defaults.
+    if (r.remaining() == 0) {
+        cycles_ = c;
+        active_mode5_ = false;
+        pending_mode5_ = false;
+        irq_inhibit_ = false;
+        frame_irq_flag_ = false;
+        pending_reset_ = false;
+        reset_delay_ = 0;
+        phase_ = 0;
+        return true;
+    }
+    // Strict tagged tail: "AFC1" + 5 booleans as u8 + 1 u8 delay + 1 u64 phase.
+    if (r.remaining() != 4 + 5 + 1 + 8) {
+        if (error) *error = "apu: malformed frame counter tail extent";
+        return false;
+    }
+    const std::uint8_t m0 = r.u8();
+    const std::uint8_t m1 = r.u8();
+    const std::uint8_t m2 = r.u8();
+    const std::uint8_t m3 = r.u8();
+    const std::uint8_t b_am5   = r.u8();
+    const std::uint8_t b_pm5   = r.u8();
+    const std::uint8_t b_inh   = r.u8();
+    const std::uint8_t b_flag  = r.u8();
+    const std::uint8_t b_pres  = r.u8();
+    const std::uint8_t b_delay = r.u8();
+    const std::uint64_t c_phase = r.u64();
+    if (!r.ok()) { if (error) *error = "apu: truncated frame counter tail"; return false; }
+    if (m0 != 'A' || m1 != 'F' || m2 != 'C' || m3 != '1') {
+        if (error) *error = "apu: bad frame counter marker";
+        return false;
+    }
+    if (b_am5 > 1 || b_pm5 > 1 || b_inh > 1 || b_flag > 1 || b_pres > 1) {
+        if (error) *error = "apu: frame counter boolean not 0/1";
+        return false;
+    }
+    if (b_delay > 4) {
+        if (error) *error = "apu: frame counter reset delay out of range";
+        return false;
+    }
+    // Phase within the active span. Use the pending mode when a reset is
+    // in flight; the phase being validated belongs to the still-active
+    // sequence (the old mode continues during the delay).
+    const std::uint64_t end = b_am5 ? 37282u : 29830u;
+    if (c_phase >= end) {
+        if (error) *error = "apu: frame counter phase beyond end-of-sequence";
+        return false;
+    }
+    if (r.remaining() != 0) {
+        if (error) *error = "apu: trailing bytes after frame counter tail";
+        return false;
+    }
+    cycles_ = c;
+    active_mode5_ = (b_am5 != 0);
+    pending_mode5_ = (b_pm5 != 0);
+    irq_inhibit_ = (b_inh != 0);
+    frame_irq_flag_ = (b_flag != 0);
+    pending_reset_ = (b_pres != 0);
+    reset_delay_ = b_delay;
+    phase_ = c_phase;
+    return true;
+}
+
+// --- Bus --------------------------------------------------------------------
+
+bool Bus::serialize(ByteWriter& w) const {
+    // Payload: 2048-byte RAM, then a 5-byte tagged tail (open-bus latch).
+    // Legacy 2048-byte payloads (no tail) are accepted on load with
+    // latch default 0.
+    w.bytes(ram_, sizeof(ram_));
+    w.u8('O'); w.u8('B'); w.u8('U'); w.u8('S');
+    w.u8(open_bus_);
+    return true;
+}
+
+bool Bus::deserialize(ByteReader& r, std::string* error) {
+    // Decode into scratch first; commit only after every check passes.
+    std::uint8_t nram[sizeof(ram_)] = {};
+    if (!r.bytes(nram, sizeof(nram))) {
+        if (error) *error = "bus: truncated ram";
+        return false;
+    }
+    std::uint8_t nlatch = 0;
+    const std::size_t tail = r.remaining();
+    if (tail == 0) {
+        // Legacy exact payload: latch defaults to 0.
+        nlatch = 0;
+    } else if (tail == 5) {
+        const std::uint8_t m0 = r.u8();
+        const std::uint8_t m1 = r.u8();
+        const std::uint8_t m2 = r.u8();
+        const std::uint8_t m3 = r.u8();
+        const std::uint8_t v = r.u8();
+        if (!r.ok()) { if (error) *error = "bus: truncated OBUS tail"; return false; }
+        if (m0 != 'O' || m1 != 'B' || m2 != 'U' || m3 != 'S') {
+            if (error) *error = "bus: bad OBUS marker";
+            return false;
+        }
+        nlatch = v;
+    } else {
+        if (error) *error = "bus: malformed tail extent";
+        return false;
+    }
+    if (r.remaining() != 0) {
+        if (error) *error = "bus: trailing bytes after tail";
+        return false;
+    }
+    for (std::size_t i = 0; i < sizeof(ram_); ++i) ram_[i] = nram[i];
+    open_bus_ = nlatch;
+    return true;
+}
+
+}  // namespace bluenes
