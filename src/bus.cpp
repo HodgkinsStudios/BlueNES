@@ -75,7 +75,8 @@ std::uint8_t Bus::read(std::uint16_t address) {
     return v;
 }
 
-void Bus::write(std::uint16_t address, std::uint8_t value) {
+void Bus::write(std::uint16_t address, std::uint8_t value,
+                bool use_timestamp, std::uint64_t timestamp) {
     // Every write drives the data bus; update the open-bus latch before the
     // address-specific handling (which may update it again for driven
     // reads, but writes themselves set the bus for the following cycle).
@@ -105,7 +106,9 @@ void Bus::write(std::uint16_t address, std::uint8_t value) {
         return;
     }
     if (address == 0x4014) {
-        const std::uint64_t cycle = cpu_ ? cpu_->cycles() : 0;
+        const std::uint64_t cycle = use_timestamp
+            ? timestamp
+            : (cpu_ ? cpu_->cycles() : 0);
         if (dma_) dma_->request_oam_dma(value, cycle);
         return;
     }

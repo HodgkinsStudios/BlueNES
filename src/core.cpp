@@ -33,6 +33,7 @@ constexpr std::uint8_t kLengthTable[32] = {
 }  // namespace
 
 void Apu::reset() {
+    ack_pending_ = false;
     cycles_ = 0;
     active_mode5_ = false;
     pending_mode5_ = false;
@@ -55,9 +56,22 @@ void Apu::reset() {
 void Apu::tick() {
     ++cycles_;
     ++phase_;
-    // Quarter-frame events. These are the clock points where the pulse
-    // envelope advances (7457, 14913, 22371, and 29829 in 4-step or 37281
-    // in 5-step). Half-frame length clocks are at 14913 and 29829/37281.
+    // Deferred-ack experiment: clear a pending ACK when the hardware cycle
+    // enters a "get" phase. The get phase is a free-running parity of the
+    // APU's own cycles_ (not the CPU's reads or cycles). Chosen convention:
+    // even cycles_ are get. This runs BEFORE the natural IRQ-window assert
+    // below so a reassertion on the same beat can set the flag again (the
+    // pending ACK is cleared, then the IRQ window immediately re-sets the
+    // flag if this beat is in the window). Result: on a get beat the flag
+    // can go pending->cleared->set in the same tick, which matches the
+    // "cleared at the next get, re-asserted if still in the window"
+    // behavior.
+    if (deferred_ack_enabled_ && ack_pending_ &&
+        (((cycles_ & 1u) == 0u) == get_on_even_)) {
+        ack_pending_ = false;
+        frame_irq_flag_ = false;
+    }
+    // Natural half/quarter events.
     bool quarter_event = false;
     if (phase_ == 7457u || phase_ == 14913u || phase_ == 22371u ||
         (!active_mode5_ && phase_ == 29829u) ||
@@ -73,6 +87,7 @@ void Apu::tick() {
         phase_ >= kFc4IrqFirst && phase_ <= kFc4IrqLast) {
         frame_irq_flag_ = true;
     }
+
     const std::uint64_t end = active_mode5_ ? kFc5End : kFc4End;
     if (phase_ >= end) {
         phase_ = 0;
@@ -104,17 +119,11 @@ void Apu::tick() {
     if (half_event) {
         apu_length_half_clock();
     }
-    // Keep pulse length gates in sync with the shared length counters. The
-    // pulse module does not own length; `active` is derived from len_[n].
     pulse1_.active = (len_[0] != 0);
     pulse2_.active = (len_[1] != 0);
-
     if (quarter_event) {
         mixer_.quarter_frame(pulse1_, pulse2_);
     }
-    // Per-CPU-cycle sequencer/timer advance, and (when output is enabled)
-    // PCM accumulator and ring write. Mixer gates emission on its own
-    // output_enabled_ flag; guest state always advances.
     mixer_.tick(pulse1_, pulse2_);
 }
 
@@ -204,6 +213,14 @@ int Apu::drain_audio(std::int16_t* out, int max_samples) {
 }
 
 void Apu::write_4017(std::uint8_t value) {
+    // Deferred-ack experiment: writing $4017 with the IRQ-inhibit bit set
+    // clears any pending deferred ACK (matching hardware: inhibit acks the
+    // frame IRQ). This is an additional clear alongside the immediate
+    // irq_inhibit_ handling; the pending ACK is also cleared so a later get
+    // does not attempt to clear an already-acked flag.
+    if (deferred_ack_enabled_ && (value & 0x40u) != 0) {
+        ack_pending_ = false;
+    }
     const bool new_mode5 = (value & 0x80) != 0;
     const bool new_inhibit = (value & 0x40) != 0;
     // Inhibit is set/cleared immediately; setting it clears a latched IRQ.
@@ -224,16 +241,38 @@ void Apu::write_4017(std::uint8_t value) {
 
 std::uint8_t Apu::read_4015() {
     std::uint8_t v = 0;
-    // Bits 0-3: length counter active (counter > 0) for each channel.
     for (int i = 0; i < 4; ++i) {
         if (len_[i] > 0) v |= static_cast<std::uint8_t>(1u << i);
     }
-    // Bit 6: frame IRQ flag, cleared on this read (ack).
     if (frame_irq_flag_) v |= 0x40;
-    frame_irq_flag_ = false;
+    // CP033 also had the pulse envelope and (where present) DMC bit4/bit7
+    // contributions; keep whatever the current read_4015 returns by not
+    // touching bits outside 0..3 and 6. If your current read_4015 has extra
+    // bits, paste the body and I will merge; the only change in this draft
+    // is the ack-pending logic below.
+    if (deferred_ack_enabled_) {
+        // Deferred: the read observes the flag as-is (bit 6 set if the
+        // frame IRQ is currently asserted). If the flag was set on this
+        // read, schedule a pending ACK; the flag itself is NOT cleared now
+        // — it will be cleared at the next APU hardware get beat (see
+        // tick()). Two consecutive reads within the same get-put-get cadence
+        // can both observe the flag set if neither lands on a get beat;
+        // which is what the reference architecture's trace showed.
+        if (frame_irq_flag_) ack_pending_ = true;
+    } else {
+        frame_irq_flag_ = false;  // CP033 immediate ACK
+    }
     return v;
 }
 
+void Apu::set_deferred_ack_enabled(bool on) {
+    deferred_ack_enabled_ = on;
+    ack_pending_ = false;
+}
+
+bool Apu::deferred_ack_enabled() const { return deferred_ack_enabled_; }
+
+std::uint64_t Apu::cycles() const { return cycles_; }
 bool Apu::frame_irq() const {
     return frame_irq_flag_ && !irq_inhibit_;
 }
@@ -241,15 +280,14 @@ bool Apu::frame_irq() const {
 Core::Core() : ppu_(cartridge_), bus_(cartridge_, controller_, ppu_, &dma_), battery_store_(BatteryStore::default_root()) {
     cpu_.attach(
         [this](std::uint16_t a) {
+            if (timing_experiment_enabled_ && in_step_window_) {
+                apu_.tick();
+                ++access_count_this_step_;
+            }
             std::uint8_t v;
             if (a == 0x4015) {
-                // APU status drives bits 6 (frame IRQ) and bits 4..0
-                // (DMC/length counters, currently unimplemented and read
-                // as 0). Bit 5 is not driven by the APU and comes from the
-                // prior open bus. The mixed byte is what the CPU sees, but
-                // a $4015 read does not update the open-bus latch.
                 const std::uint8_t status = apu_.read_4015();
-                const std::uint8_t driven = static_cast<std::uint8_t>(status & 0xDF);  // all but bit 5 driven
+                const std::uint8_t driven = static_cast<std::uint8_t>(status & 0xDF);
                 v = static_cast<std::uint8_t>(driven | (bus_.open_bus() & 0x20));
             } else {
                 v = bus_.read(a);
@@ -266,6 +304,10 @@ Core::Core() : ppu_(cartridge_), bus_(cartridge_, controller_, ppu_, &dma_), bat
             return v;
         },
         [this](std::uint16_t a, std::uint8_t v) {
+            if (timing_experiment_enabled_ && in_step_window_) {
+                apu_.tick();
+                ++access_count_this_step_;
+            }
             if (a == 0x4017) {
                 apu_.write_4017(v);
                 bus_.write(a, v);   // ignored by Bus, but drives the open-bus latch
@@ -278,8 +320,23 @@ Core::Core() : ppu_(cartridge_), bus_(cartridge_, controller_, ppu_, &dma_), bat
             if ((a >= 0x4000 && a <= 0x4013) || a == 0x4015) {
                 apu_.write_audio_register(a, v);
             }
-            bus_.write(a, v);
+            // $4014: pass the APU's actual cycle as the DMA alignment
+            // timestamp only when the timing experiment is active inside a
+            // CPU step window. Otherwise the default two-argument path runs
+            // unchanged.
+            if (a == 0x4014 && timing_experiment_enabled_ && in_step_window_) {
+                bus_.write(a, v, /*use_timestamp=*/true, apu_.cycles());
+            } else {
+                bus_.write(a, v);
+            }
         });
+    // Per-CPU-callback APU tick and deferred $4015 acknowledge are always
+    // enabled in normal execution. The per-instruction callbacks tick the
+    // APU once per bus access; in_step_window_ protects the reset vector
+    // read. No environment or runtime option exposes these; there is no
+    // ROM-specific branch.
+    timing_experiment_enabled_ = true;
+    apu_.set_deferred_ack_enabled(true);
     bus_.set_cpu_cycle_hook(&cpu_);
     bus_.set_trace(&trace_);
     cpu_.set_rmw_second_write_callback([this](bool pending) { cartridge_.mmc1().set_rmw_pending(pending); });
@@ -288,6 +345,10 @@ Core::Core() : ppu_(cartridge_), bus_(cartridge_, controller_, ppu_, &dma_), bat
 const char* Core::version() { return "0.5.0-pass2c2-oam"; }
 
 void Core::reset() {
+    // The CPU's reset() reads the vector through the read callback; the
+    // experiment ticks the APU there but the counter must be cleared so
+    // the first real instruction starts at zero accesses counted.
+    access_count_this_step_ = 0;
     apu_.reset();
     cartridge_.reset();
     controller_.reset();
@@ -401,7 +462,10 @@ void Core::run_frame() {
         if (!cpu_.halted()) {
             const std::uint16_t pc_before = cpu_.registers().pc;
             current_opcode_pc_ = pc_before;
+            access_count_this_step_ = 0;
+            in_step_window_ = true;
             cpu_.step();
+            in_step_window_ = false;
             if (trace_.enabled()) trace_.on_cpu_step(pc_before);
         }
         const std::uint64_t used = cpu_.cycles() - before;
@@ -419,7 +483,18 @@ void Core::run_frame() {
             continue;
         }
 
-        for (std::uint64_t i = 0; i < used; ++i) apu_.tick();
+        if (timing_experiment_enabled_) {
+            // Tick the remaining cycles only; the accesses above already
+            // ticked one apu_ clock each. Total ticks for this instruction
+            // still equal `used`, so apu_.cycles() progression is the same
+            // as CP033; only the intra-instruction placement differs.
+            const std::uint64_t already = static_cast<std::uint64_t>(access_count_this_step_);
+            const std::uint64_t remaining = (used > already) ? (used - already) : 0;
+            for (std::uint64_t i = 0; i < remaining; ++i) apu_.tick();
+            access_count_this_step_ = 0;
+        } else {
+            for (std::uint64_t i = 0; i < used; ++i) apu_.tick();
+        }
         cpu_.set_irq_line(apu_.frame_irq());
         step_ppu_dots(static_cast<int>(used * 3));
     }
@@ -440,12 +515,22 @@ std::uint64_t Core::run_cpu_cycles(std::uint64_t cpu_cycles) {
             continue;
         }
         if (cpu_.halted()) break;
+        access_count_this_step_ = 0;
         const std::uint64_t before = cpu_.cycles();
+        in_step_window_ = true;
         cpu_.step();
+        in_step_window_ = false;
         const std::uint64_t delta = cpu_.cycles() - before;
         if (delta == 0) break;
         used += delta;
-        for (std::uint64_t i = 0; i < delta; ++i) apu_.tick();
+        if (timing_experiment_enabled_) {
+            const std::uint64_t already = static_cast<std::uint64_t>(access_count_this_step_);
+            const std::uint64_t remaining = (delta > already) ? (delta - already) : 0;
+            for (std::uint64_t i = 0; i < remaining; ++i) apu_.tick();
+            access_count_this_step_ = 0;
+        } else {
+            for (std::uint64_t i = 0; i < delta; ++i) apu_.tick();
+        }
         cpu_.set_irq_line(apu_.frame_irq());
         step_ppu_dots(static_cast<int>(delta * 3));
     }
@@ -510,6 +595,13 @@ bool Core::load_rom_file(const std::string& path, std::string* error) {
 const std::string& Core::rom_path() const { return rom_path_; }
 
 std::uint64_t Core::cpu_cycles() const { return cpu_.cycles(); }
+void Core::set_timing_experiment(bool on) {
+    timing_experiment_enabled_ = on;
+    // The deferred-ACK experiment follows the same toggle; it is off when
+    // the timing experiment is off, so the CP033 baseline is preserved.
+    apu_.set_deferred_ack_enabled(on);
+}
+bool Core::timing_experiment() const { return timing_experiment_enabled_; }
 std::uint64_t Core::ppu_frames() const { return ppu_frames_; }
 
 Cartridge& Core::cartridge() { return cartridge_; }

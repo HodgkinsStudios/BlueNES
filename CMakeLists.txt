@@ -311,3 +311,18 @@ if(BLUENES_ENABLE_GUI)
   set_tests_properties(bluenes_audio_sink_dummy_test PROPERTIES
     ENVIRONMENT "SDL_AUDIODRIVER=dummy;SDL_VIDEODRIVER=dummy")
 endif()
+
+add_executable(bluenes_bus_oam_dma_timestamp tests/bus_oam_dma_timestamp_test.cpp)
+target_link_libraries(bluenes_bus_oam_dma_timestamp PRIVATE bluenes_core)
+target_compile_options(bluenes_bus_oam_dma_timestamp PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME bluenes_bus_oam_dma_timestamp COMMAND bluenes_bus_oam_dma_timestamp)
+
+add_executable(bluenes_apu_serialize tests/apu_serialize_test.cpp)
+target_link_libraries(bluenes_apu_serialize PRIVATE bluenes_core)
+target_compile_options(bluenes_apu_serialize PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME bluenes_apu_serialize COMMAND bluenes_apu_serialize)
+
+add_executable(bluenes_apu_deferred_ack tests/apu_deferred_ack_test.cpp)
+target_link_libraries(bluenes_apu_deferred_ack PRIVATE bluenes_core)
+target_compile_options(bluenes_apu_deferred_ack PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME bluenes_apu_deferred_ack COMMAND bluenes_apu_deferred_ack)

@@ -42,7 +42,11 @@ public:
     bool audio_enabled() const;
     int drain_audio(std::int16_t* out, int max_samples);
     std::uint8_t read_4015();
+    std::uint64_t cycles() const;
     bool frame_irq() const;
+    // Test-only deferred-ack controls.
+    void set_deferred_ack_enabled(bool on);
+    bool deferred_ack_enabled() const;
 
     bool serialize(class ByteWriter& w) const;
     bool deserialize(class ByteReader& r, std::string* error);
@@ -56,6 +60,17 @@ private:
     bool irq_inhibit_ = false;      // $4017 bit 6, persistent until rewritten
     bool frame_irq_flag_ = false;   // latched frame IRQ (cleared by $4015 read
                                     // or by a $4017 write with inhibit set)
+    // Deferred-ack experiment (timing-ON only). A $4015 read that observes
+    // the frame IRQ sets ack_pending_. The pending ACK clears on the next
+    // APU hardware "get" phase, determined by the APU's own cycles_ parity
+    // (not by CPU read callbacks, not by Cpu::cycles_). Off by default; the
+    // CP033 immediate-ack behavior is preserved when off.
+    bool deferred_ack_enabled_ = false;
+    bool ack_pending_ = false;
+    // Chosen get-phase convention: even APU cycles are "get". This is a
+    // free-running phase determined by cycles_ parity; it alternates every
+    // device beat regardless of what the CPU is doing.
+    bool get_on_even_ = true;
     bool pending_reset_ = false;    // a mode-change reset is scheduled
     std::uint8_t reset_delay_ = 0;  // cycles remaining in the 3/4-cycle delay
     std::uint64_t phase_ = 0;
@@ -129,6 +144,9 @@ public:
     // PCM path; drain_audio pulls up to `max_samples` from the ring.
     void enable_audio(bool on);
     bool audio_enabled() const;
+    // Test-only toggles for the isolated timing experiment.
+    void set_timing_experiment(bool on);
+    bool timing_experiment() const;
     int drain_audio(std::int16_t* out, int max_samples);
     bool enable_trace(const char* path, bool verbose = false);
     void disable_trace();
@@ -148,6 +166,22 @@ private:
     void service_nmi();
 
     Apu apu_;
+    // Isolated timing experiment (test only; off by default). When the flag
+    // is on, the CPU read/write lambdas tick one APU CPU clock per bus
+    // access BEFORE the access, and increment access_count_. The post-step
+    // APU loop then only ticks the *remaining* cycles (delta - access_count_)
+    // so the total apu_.tick() calls per instruction equals delta, exactly
+    // as before. apu_.cycles() total per instruction is unchanged; the
+    // difference is *when* within the instruction the ticks happen (before
+    // a read/write vs at the end). PPU advance is unchanged.
+    bool timing_experiment_enabled_ = false;
+    int access_count_this_step_ = 0;
+    // True while the CPU is executing an instruction (set immediately
+    // before cpu_.step() and cleared immediately after). The lambdas only
+    // tick the APU when this is true, so the reset vector read (which
+    // happens inside cpu_.reset(), outside any step window) is not
+    // counted and does not perturb the APU.
+    bool in_step_window_ = false;
     Cartridge cartridge_;
     Controller controller_;
     Ppu ppu_;

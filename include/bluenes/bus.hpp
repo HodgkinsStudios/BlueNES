@@ -31,7 +31,13 @@ public:
     void reset();
 
     std::uint8_t read(std::uint16_t address);
-    void write(std::uint16_t address, std::uint8_t value);
+    // The optional timestamp is used only by the $4014 branch: when
+    // `use_timestamp` is true, the DMA alignment uses `timestamp` (the APU
+    // cycle at the write) instead of `cpu_->cycles()`. When false (the
+    // default) the existing path runs unchanged. Every other branch of
+    // write() is identical to the two-argument call.
+    void write(std::uint16_t address, std::uint8_t value,
+               bool use_timestamp = false, std::uint64_t timestamp = 0);
 
     // Set by Core so $4014 writes can record the current CPU cycle parity.
     void set_cpu_cycle_hook(class Cpu* cpu);

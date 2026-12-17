@@ -164,7 +164,8 @@ bool Dma::deserialize(ByteReader& r, std::string* error) {
 
 bool Apu::serialize(ByteWriter& w) const {
     w.u64(cycles_);
-    // AFC1 tail: frame-counter state (26-byte total payload legacy prefix).
+    // AFC1 tail: frame-counter state (18 bytes after the u64: marker + 5
+    // bools + 1 delay + 8 phase).
     w.u8('A'); w.u8('F'); w.u8('C'); w.u8('1');
     w.u8(active_mode5_    ? 1 : 0);
     w.u8(pending_mode5_   ? 1 : 0);
@@ -173,120 +174,157 @@ bool Apu::serialize(ByteWriter& w) const {
     w.u8(pending_reset_   ? 1 : 0);
     w.u8(reset_delay_);
     w.u64(phase_);
-    // LEN1 tail: length counter state (36-byte total payload).
+    // LEN1 tail: length-counter state (10 bytes: marker + 4 counters + enable
+    // + halt).
     w.u8('L'); w.u8('E'); w.u8('N'); w.u8('1');
     w.u8(len_[0]); w.u8(len_[1]); w.u8(len_[2]); w.u8(len_[3]);
     w.u8(len_enable_);
     w.u8(len_halt_);
+    // ACK1 tail: deferred $4015 acknowledge pending flag (5 bytes: marker +
+    // 1 bool). Total payload: 8 + 18 + 10 + 5 = 41 bytes.
+    w.u8('A'); w.u8('C'); w.u8('K'); w.u8('1');
+    w.u8(ack_pending_ ? 1 : 0);
     return true;
 }
 
 bool Apu::deserialize(ByteReader& r, std::string* error) {
     const std::uint64_t c = r.u64();
     if (!r.ok()) { if (error) *error = "apu: truncated"; return false; }
-    // Legacy exact payload (u64 cycles_ only): accept with defaults.
-    if (r.remaining() == 0) {
-        cycles_ = c;
-        active_mode5_ = false;
-        pending_mode5_ = false;
-        irq_inhibit_ = false;
-        frame_irq_flag_ = false;
-        pending_reset_ = false;
-        reset_delay_ = 0;
-        phase_ = 0;
-        for (int i = 0; i < 4; ++i) len_[i] = 0;
-        len_enable_ = 0;
-        len_halt_ = 0;
-        return true;
-    }
-    // 26-byte payload: cycles + AFC1 tail only (no LEN1).
-    // 36-byte payload: cycles + AFC1 tail + LEN1 tail.
-    if (r.remaining() != 18 && r.remaining() != 28) {
+    // Accepted payload sizes after the u64 cycles_ word:
+    //   0  bytes -> 8-byte legacy (cycles only)
+    //   18 bytes -> 26-byte (AFC1 only)
+    //   28 bytes -> 36-byte (AFC1 + LEN1)
+    //   33 bytes -> 41-byte (AFC1 + LEN1 + ACK1)
+    // Any other extent is rejected before commit.
+    const std::size_t ext = r.remaining();
+    if (ext != 0 && ext != 18 && ext != 28 && ext != 33) {
         if (error) *error = "apu: malformed tail extent";
         return false;
     }
-    const std::uint8_t m0 = r.u8();
-    const std::uint8_t m1 = r.u8();
-    const std::uint8_t m2 = r.u8();
-    const std::uint8_t m3 = r.u8();
-    const std::uint8_t b_am5   = r.u8();
-    const std::uint8_t b_pm5   = r.u8();
-    const std::uint8_t b_inh   = r.u8();
-    const std::uint8_t b_flag  = r.u8();
-    const std::uint8_t b_pres  = r.u8();
-    const std::uint8_t b_delay = r.u8();
-    const std::uint64_t c_phase = r.u64();
-    if (!r.ok()) { if (error) *error = "apu: truncated frame counter tail"; return false; }
-    if (m0 != 'A' || m1 != 'F' || m2 != 'C' || m3 != '1') {
-        if (error) *error = "apu: bad frame counter marker";
-        return false;
-    }
-    if (b_am5 > 1 || b_pm5 > 1 || b_inh > 1 || b_flag > 1 || b_pres > 1) {
-        if (error) *error = "apu: frame counter boolean not 0/1";
-        return false;
-    }
-    if (b_delay > 4) {
-        if (error) *error = "apu: frame counter reset delay out of range";
-        return false;
-    }
-    const std::uint64_t end = b_am5 ? 37282u : 29830u;
-    if (c_phase >= end) {
-        if (error) *error = "apu: frame counter phase beyond end-of-sequence";
-        return false;
-    }
-    // Optional LEN1 tail.
-    std::uint8_t nlen[4] = {0, 0, 0, 0};
+    // Scratch locals; commit only after all checks pass.
+    bool n_active_mode5 = false;
+    bool n_pending_mode5 = false;
+    bool n_irq_inhibit = false;
+    bool n_frame_irq_flag = false;
+    bool n_pending_reset = false;
+    std::uint8_t n_delay = 0;
+    std::uint64_t n_phase = 0;
+    std::uint8_t n_len[4] = {0, 0, 0, 0};
     std::uint8_t n_en = 0;
     std::uint8_t n_halt = 0;
-    if (r.remaining() == 10) {
-        const std::uint8_t l0 = r.u8();
-        const std::uint8_t l1 = r.u8();
-        const std::uint8_t l2 = r.u8();
-        const std::uint8_t l3 = r.u8();
-        if (!r.ok()) { if (error) *error = "apu: truncated LEN1 marker"; return false; }
-        if (l0 != 'L' || l1 != 'E' || l2 != 'N' || l3 != '1') {
-            if (error) *error = "apu: bad LEN1 marker";
+    bool n_ack = false;
+
+    if (ext == 0) {
+        // 8-byte legacy: leave all defaults (0/false).
+    } else {
+        // AFC1 (18 bytes) is always present for ext >= 18.
+        const std::uint8_t m0 = r.u8();
+        const std::uint8_t m1 = r.u8();
+        const std::uint8_t m2 = r.u8();
+        const std::uint8_t m3 = r.u8();
+        const std::uint8_t b_am5   = r.u8();
+        const std::uint8_t b_pm5   = r.u8();
+        const std::uint8_t b_inh   = r.u8();
+        const std::uint8_t b_flag  = r.u8();
+        const std::uint8_t b_pres  = r.u8();
+        const std::uint8_t b_delay = r.u8();
+        const std::uint64_t c_phase = r.u64();
+        if (!r.ok()) { if (error) *error = "apu: truncated AFC1 tail"; return false; }
+        if (m0 != 'A' || m1 != 'F' || m2 != 'C' || m3 != '1') {
+            if (error) *error = "apu: bad AFC1 marker";
             return false;
         }
-        nlen[0] = r.u8();
-        nlen[1] = r.u8();
-        nlen[2] = r.u8();
-        nlen[3] = r.u8();
-        n_en   = r.u8();
-        n_halt = r.u8();
-        if (!r.ok()) { if (error) *error = "apu: truncated LEN1 body"; return false; }
-        if ((n_en & 0xF0) != 0 || (n_halt & 0xF0) != 0) {
-            if (error) *error = "apu: LEN1 enable/halt high bits set";
+        if (b_am5 > 1 || b_pm5 > 1 || b_inh > 1 || b_flag > 1 || b_pres > 1) {
+            if (error) *error = "apu: AFC1 boolean not 0/1";
             return false;
         }
-        // A disabled channel must have count 0 (disable forces 0 at write
-        // time; a nonzero count with enable clear is an inconsistent state).
-        for (int i = 0; i < 4; ++i) {
-            if ((n_en & (1u << i)) == 0 && nlen[i] != 0) {
-                if (error) *error = "apu: LEN1 disabled channel nonzero count";
+        if (b_delay > 4) {
+            if (error) *error = "apu: AFC1 reset delay out of range";
+            return false;
+        }
+        const std::uint64_t end = b_am5 ? 37282u : 29830u;
+        if (c_phase >= end) {
+            if (error) *error = "apu: AFC1 phase beyond end-of-sequence";
+            return false;
+        }
+        n_active_mode5 = (b_am5 != 0);
+        n_pending_mode5 = (b_pm5 != 0);
+        n_irq_inhibit = (b_inh != 0);
+        n_frame_irq_flag = (b_flag != 0);
+        n_pending_reset = (b_pres != 0);
+        n_delay = b_delay;
+        n_phase = c_phase;
+
+        // LEN1 (10 bytes) is present when ext is 28 or 33; absent when ext
+        // is 18.
+        if (ext == 28 || ext == 33) {
+            const std::uint8_t l0 = r.u8();
+            const std::uint8_t l1 = r.u8();
+            const std::uint8_t l2 = r.u8();
+            const std::uint8_t l3 = r.u8();
+            if (!r.ok()) { if (error) *error = "apu: truncated LEN1 marker"; return false; }
+            if (l0 != 'L' || l1 != 'E' || l2 != 'N' || l3 != '1') {
+                if (error) *error = "apu: bad LEN1 marker";
                 return false;
             }
+            n_len[0] = r.u8();
+            n_len[1] = r.u8();
+            n_len[2] = r.u8();
+            n_len[3] = r.u8();
+            n_en   = r.u8();
+            n_halt = r.u8();
+            if (!r.ok()) { if (error) *error = "apu: truncated LEN1 body"; return false; }
+            if ((n_en & 0xF0) != 0 || (n_halt & 0xF0) != 0) {
+                if (error) *error = "apu: LEN1 enable/halt high bits set";
+                return false;
+            }
+            for (int i = 0; i < 4; ++i) {
+                if ((n_en & (1u << i)) == 0 && n_len[i] != 0) {
+                    if (error) *error = "apu: LEN1 disabled channel nonzero count";
+                    return false;
+                }
+            }
         }
-    } else if (r.remaining() != 0) {
-        if (error) *error = "apu: malformed tail extent";
-        return false;
+
+        // ACK1 (5 bytes) is present when ext is 33.
+        if (ext == 33) {
+            const std::uint8_t a0 = r.u8();
+            const std::uint8_t a1 = r.u8();
+            const std::uint8_t a2 = r.u8();
+            const std::uint8_t a3 = r.u8();
+            const std::uint8_t b_ack = r.u8();
+            if (!r.ok()) { if (error) *error = "apu: truncated ACK1 tail"; return false; }
+            if (a0 != 'A' || a1 != 'C' || a2 != 'K' || a3 != '1') {
+                if (error) *error = "apu: bad ACK1 marker";
+                return false;
+            }
+            if (b_ack > 1) {
+                if (error) *error = "apu: ACK1 bool not 0/1";
+                return false;
+            }
+            n_ack = (b_ack != 0);
+        }
     }
+
     if (r.remaining() != 0) {
         if (error) *error = "apu: trailing bytes after tail";
         return false;
     }
-    // Commit only after all checks passed.
+
+    // Commit only after full validation. Legacy loads (ext 0/18/28) leave
+    // ack_pending_ false.
     cycles_ = c;
-    active_mode5_ = (b_am5 != 0);
-    pending_mode5_ = (b_pm5 != 0);
-    irq_inhibit_ = (b_inh != 0);
-    frame_irq_flag_ = (b_flag != 0);
-    pending_reset_ = (b_pres != 0);
-    reset_delay_ = b_delay;
-    phase_ = c_phase;
-    for (int i = 0; i < 4; ++i) len_[i] = nlen[i];
+    active_mode5_ = n_active_mode5;
+    pending_mode5_ = n_pending_mode5;
+    irq_inhibit_ = n_irq_inhibit;
+    frame_irq_flag_ = n_frame_irq_flag;
+    pending_reset_ = n_pending_reset;
+    reset_delay_ = n_delay;
+    phase_ = n_phase;
+    for (int i = 0; i < 4; ++i) len_[i] = n_len[i];
     len_enable_ = n_en;
     len_halt_ = n_halt;
+    ack_pending_ = n_ack;
     return true;
 }
 
