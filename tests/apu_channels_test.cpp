@@ -129,21 +129,10 @@ void test_dc_blocking_converges_to_silence() {
     // ~255 from the fixed-point decay). Then silence (both inactive) with
     // disable/enable clearing filter history must yield true zeros.
     bluenes::PulseMixer m;
-    bluenes::PulseChannel p1 = make_pulse(65535, 2, 15, true);
-    p1.phase = 1;          // duty 2 high
-    p1.timer = 65535;      // large timer: no sequencer advance in test window
-    p1.odd_cycle = false;
-    bluenes::PulseChannel p2;
-    p2.active = false;
-
+    bluenes::PulseChannel p1, p2;
     m.enable_output(true);
 
-    // Advance the mixer without advancing the channel: call tick() many times
-    // but the timer is large enough that phase stays 1 and output is a
-    // constant 4095 (level 15 * 273). Ring capacity 4096. We collect into a
-    // large caller buffer in stages: drain is non-blocking; if we let the ring
-    // fill, samples are dropped (which is fine for the DC-settle check, but
-    // we want explicit transient vs tail measurement, so drain frequently).
+    // A held triangle DAC is a constant level at the mixer input.
     std::vector<std::int16_t> samples;
     samples.reserve(6000);
     std::int16_t buf[4096];
@@ -154,7 +143,7 @@ void test_dc_blocking_converges_to_silence() {
     int emitted = 0;
     std::uint64_t dropped_before = m.dropped();
     for (int i = 0; i < 200000; ++i) {
-        m.tick(p1, p2);
+        m.tick(p1, p2, 13);
         if (m.dropped() != dropped_before) {
             // Ring filled: drain now.
             const int got = m.drain(buf, 4096);
@@ -321,6 +310,69 @@ void test_frequency_period_sequencer_wrap() {
     }
 }
 
+void test_triangle_linear_gate_and_dac_hold() {
+    bluenes::TriangleChannel t;
+    t.period = 2;
+    t.reload_value = 3;
+    t.reload = true;
+    t.quarter_frame();
+    check(t.linear == 3 && !t.reload, "triangle reloads on quarter frame");
+    t.tick(true);
+    t.tick(true);
+    t.tick(true);
+    check(t.phase == 16, "triangle period counts three CPU cycles");
+    t.tick(true);
+    check(t.phase == 17 && t.output() == 1, "triangle advances to rising DAC value");
+    for (int i = 0; i < 3; ++i) t.quarter_frame();
+    for (int i = 0; i < 20; ++i) t.tick(true);
+    check(t.linear == 0 && t.output() == 1, "closed linear gate preserves DAC");
+    t.reload = t.control = true;
+    t.quarter_frame();
+    t.quarter_frame();
+    check(t.linear == 3 && t.reload, "triangle control keeps reload asserted");
+    for (int i = 0; i < 20; ++i) t.tick(false);
+    check(t.output() == 1, "zero length also holds DAC");
+}
+
+void test_noise_timer_taps_and_envelope() {
+    for (const bool short_mode : {false, true}) {
+        bluenes::NoiseChannel n;
+        n.shift = 0x40;
+        n.short_mode = short_mode;
+        n.tick();
+        check(n.shift == (short_mode ? 0x4020 : 0x0020), "noise selects correct LFSR tap");
+        for (int i = 0; i < 3; ++i) n.tick();
+        check(n.shift == (short_mode ? 0x4020 : 0x0020), "noise period is four CPU cycles");
+        n.tick();
+        check(n.shift != (short_mode ? 0x4020 : 0x0020), "noise LFSR clocks on fourth cycle");
+    }
+    bluenes::NoiseChannel n;
+    n.shift = 2;
+    n.env_start = true;
+    n.quarter_frame();
+    check(n.output(true) == 15 && n.output(false) == 0, "noise envelope and length gate");
+    n.quarter_frame();
+    check(n.output(true) == 14, "noise envelope decays");
+    n.shift = 3;
+    check(n.output(true) == 0, "noise LFSR low bit mutes output");
+}
+
+void test_pulse_sweep_negate_and_overflow() {
+    auto p1 = make_pulse(200, 2, 15, true);
+    auto p2 = p1;
+    p1.sweep = p2.sweep = 0x89;
+    p1.sweep_reload = p2.sweep_reload = true;
+    p1.half_frame(true);
+    p2.half_frame(false);
+    check(p1.period == 99 && p2.period == 100, "pulse sweep negate differs by one");
+    p1.period = 1500;
+    p1.sweep = 0x81;
+    p1.phase = 1;
+    check(p1.output(true) == 0, "sweep target overflow mutes pulse");
+    p1.half_frame(true);
+    check(p1.period == 1500, "overflow does not update timer period");
+}
+
 }  // namespace
 
 int main() {
@@ -333,6 +385,9 @@ int main() {
     test_envelope_clocking();
     test_muted_period_below_8();
     test_frequency_period_sequencer_wrap();
+    test_triangle_linear_gate_and_dac_hold();
+    test_noise_timer_taps_and_envelope();
+    test_pulse_sweep_negate_and_overflow();
     if (failures != 0) {
         std::cerr << "apu_channels_test: " << failures << " failure(s)\n";
         return 1;

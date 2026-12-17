@@ -14,6 +14,7 @@ constexpr std::uint64_t kVblankEnd   = 261 * 341 + 1;
 constexpr std::uint8_t kStatusVblank = 0x80;
 constexpr std::uint8_t kCtrlNmiEnable = 0x80;
 constexpr std::uint8_t kCtrlIncrement32 = 0x04;
+constexpr std::uint8_t kCtrlSpritePattern = 0x08;
 constexpr std::uint8_t kCtrlBgPattern = 0x10;
 constexpr std::uint8_t kMaskShowBg = 0x08;
 constexpr std::uint8_t kMaskShowBgLeft = 0x02;
@@ -476,7 +477,7 @@ std::uint8_t Ppu::sprite_pixel(int oam_index, int row, int col,
             eff_row -= 8;
         }
     } else {
-        pattern_base = (ctrl_ & kCtrlBgPattern) ? 0x1000 : 0x0000;
+        pattern_base = (ctrl_ & kCtrlSpritePattern) ? 0x1000 : 0x0000;
         actual_tile = tile;
     }
 

@@ -5,7 +5,7 @@
 
 namespace bluenes {
 
-// Guest-clock pulse channels (pulse 1 and pulse 2) for NES audio stage A1.
+// Guest-clock NES pulse channels.
 // Pure C++17, no SDL, no allocation in the per-cycle path.
 //
 // Supported:
@@ -16,8 +16,7 @@ namespace bluenes {
 //   - bipolar output with DC blocking (single-pole high-pass)
 //
 // Not supported (and not claimed):
-//   - sweep ($4001/$4005)
-//   - triangle, noise, DMC
+//   - DMC (not part of the waveform channels below)
 //   - band-limiting filter (raw per-sample values are emitted)
 //
 // Length gating is external: the caller sets `active` from the shared
@@ -44,7 +43,44 @@ struct PulseChannel {
     // External length gate (set by the owner).
     bool active = false;
 
-    std::int16_t output() const;
+    std::uint8_t sweep = 0;
+    std::uint8_t sweep_divider = 0;
+    bool sweep_reload = false;
+
+    int sweep_target(bool first_channel) const;
+    void half_frame(bool first_channel);
+    std::int16_t output(bool first_channel = false) const;
+};
+
+struct TriangleChannel {
+    std::uint16_t period = 0;
+    std::uint16_t timer = 0;
+    std::uint8_t reload_value = 0;
+    std::uint8_t linear = 0;
+    std::uint8_t phase = 15;   // Initial DAC level is zero.
+    bool control = false;
+    bool reload = false;
+
+    void tick(bool length_active);
+    void quarter_frame();
+    std::uint8_t output() const;
+};
+
+struct NoiseChannel {
+    std::uint16_t timer = 0;
+    std::uint16_t shift = 1;
+    std::uint8_t rate = 0;
+    std::uint8_t volume = 0;
+    std::uint8_t env_level = 0;
+    std::uint8_t env_divider = 0;
+    bool short_mode = false;
+    bool length_halt = false;
+    bool const_volume = false;
+    bool env_start = false;
+
+    void tick();
+    void quarter_frame();
+    std::uint8_t output(bool length_active) const;
 };
 
 // Mixer with a fixed integer sample accumulator and a bounded ring.
@@ -63,7 +99,8 @@ public:
 
     // Called once per CPU cycle by Apu::tick(); advances per-cycle channel
     // state and the sample accumulator. Never allocates.
-    void tick(PulseChannel& p1, PulseChannel& p2);
+    void tick(PulseChannel& p1, PulseChannel& p2,
+              std::uint8_t triangle = 0, std::uint8_t noise = 0);
 
     // Non-allocating drain into `out` (caller-owned buffer, capacity
     // `max_samples`). Returns the number of samples written; may be less

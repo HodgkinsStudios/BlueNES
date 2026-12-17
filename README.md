@@ -86,7 +86,9 @@ memory configurations are rejected at load.
 
 The desktop GUI provides a native File > Open NES ROM dialog, keyboard and
 gamepad remapping (including gamepad hotplug), battery-backed cartridge save
-files, and save-state slots 1–4. Audio is partial: pulse channels render to 48 kHz mono PCM and are played on the desktop build; triangle, noise, DMC and the full APU mixer are not implemented. The
+files, and save-state slots 1–4. Desktop audio mixes pulse (including sweep), triangle, and noise channels
+into 48 kHz mono PCM. DMC sample playback and the full nonlinear mixer are
+not implemented. The
 headless CLI accepts `--pad-frame`, `--dump-ppm`, `--dump-ram`, `--trace`,
 `--read-trace`, and related diagnostic flags; see `--help` for the current
 list.

@@ -47,6 +47,8 @@ void Apu::reset() {
     len_halt_ = 0;
     pulse1_ = PulseChannel{};
     pulse2_ = PulseChannel{};
+    triangle_ = TriangleChannel{};
+    noise_ = NoiseChannel{};
     // Reset clears channel/mixer state but preserves the audio-enabled
     // setting: a GUI that has already opened the audio device should not
     // have to re-enable output on ROM reset.
@@ -118,13 +120,19 @@ void Apu::tick() {
 
     if (half_event) {
         apu_length_half_clock();
+        pulse1_.half_frame(true);
+        pulse2_.half_frame(false);
     }
     pulse1_.active = (len_[0] != 0);
     pulse2_.active = (len_[1] != 0);
     if (quarter_event) {
         mixer_.quarter_frame(pulse1_, pulse2_);
+        triangle_.quarter_frame();
+        noise_.quarter_frame();
     }
-    mixer_.tick(pulse1_, pulse2_);
+    triangle_.tick(len_[2] != 0);
+    noise_.tick();
+    mixer_.tick(pulse1_, pulse2_, triangle_.output(), noise_.output(len_[3] != 0));
 }
 
 void Apu::apu_length_half_clock() {
@@ -144,7 +152,9 @@ void Apu::write_audio_register(std::uint16_t address, std::uint8_t value) {
             pulse1_.volume = static_cast<std::uint8_t>(value & 0x0F);
             pulse1_.env_loop = (value & 0x20) != 0;
             break;
-        case 0x4001:  // pulse 1 sweep: stored, not applied in A1
+        case 0x4001:
+            pulse1_.sweep = value;
+            pulse1_.sweep_reload = true;
             break;
         case 0x4002:  // pulse 1 timer low
             pulse1_.period = static_cast<std::uint16_t>(
@@ -165,7 +175,9 @@ void Apu::write_audio_register(std::uint16_t address, std::uint8_t value) {
             pulse2_.volume = static_cast<std::uint8_t>(value & 0x0F);
             pulse2_.env_loop = (value & 0x20) != 0;
             break;
-        case 0x4005:  // pulse 2 sweep: stored, not applied in A1
+        case 0x4005:
+            pulse2_.sweep = value;
+            pulse2_.sweep_reload = true;
             break;
         case 0x4006:  // pulse 2 timer low
             pulse2_.period = static_cast<std::uint16_t>(
@@ -178,17 +190,33 @@ void Apu::write_audio_register(std::uint16_t address, std::uint8_t value) {
             pulse2_.env_start = true;
             pulse2_.phase = 0;
             break;
-        case 0x4008:  // triangle linear counter halt bit only
+        case 0x4008:
             if (value & 0x80) len_halt_ |= 0x04; else len_halt_ &= ~0x04;
+            triangle_.control = (value & 0x80u) != 0;
+            triangle_.reload_value = value & 0x7Fu;
             break;
-        case 0x400B:  // triangle length load
+        case 0x400A:
+            triangle_.period = static_cast<std::uint16_t>((triangle_.period & 0x700u) | value);
+            break;
+        case 0x400B:
             if (len_enable_ & 0x04) len_[2] = kLengthTable[(value >> 3) & 0x1F];
+            triangle_.period = static_cast<std::uint16_t>((triangle_.period & 0xFFu) |
+                                                          ((value & 7u) << 8));
+            triangle_.reload = true;
             break;
-        case 0x400C:  // noise control: halt bit only
+        case 0x400C:
             if (value & 0x20) len_halt_ |= 0x08; else len_halt_ &= ~0x08;
+            noise_.length_halt = (value & 0x20u) != 0;
+            noise_.const_volume = (value & 0x10u) != 0;
+            noise_.volume = value & 0x0Fu;
             break;
-        case 0x400F:  // noise length load
+        case 0x400E:
+            noise_.short_mode = (value & 0x80u) != 0;
+            noise_.rate = value & 0x0Fu;
+            break;
+        case 0x400F:
             if (len_enable_ & 0x08) len_[3] = kLengthTable[(value >> 3) & 0x1F];
+            noise_.env_start = true;
             break;
         case 0x4015: {
             const std::uint8_t old_en = len_enable_;

@@ -27,17 +27,17 @@ bluenes::Apu make_state() {
     return a;
 }
 
-void test_roundtrip_41_bytes() {
+void test_roundtrip_84_bytes() {
     bluenes::Apu src = make_state();
     bluenes::ByteWriter w;
     check(src.serialize(w), "serialize");
-    check(w.data().size() == 41, "serialized payload is 41 bytes (got " +
+    check(w.data().size() == 84, "serialized payload is 84 bytes (got " +
                                  std::to_string(w.data().size()) + ")");
     bluenes::Apu dst;
     dst.reset();
     bluenes::ByteReader r(w.data().data(), w.data().size());
     std::string err;
-    check(dst.deserialize(r, &err), "deserialize 41-byte payload");
+    check(dst.deserialize(r, &err), "deserialize full payload");
     // Compare $4015 read (length bits) and cycles indirectly via
     // subsequent identical tick advance.
     const std::uint8_t s = src.read_4015();
@@ -50,7 +50,15 @@ void test_legacy_8_26_36_accepted() {
     bluenes::ByteWriter w;
     check(src.serialize(w), "serialize");
     const std::vector<std::uint8_t> full = w.data();
-    check(full.size() == 41, "full payload is 41 bytes");
+    check(full.size() == 84, "full payload is 84 bytes");
+
+    std::vector<std::uint8_t> p41(full.begin(), full.begin() + 41);
+    bluenes::Apu d41;
+    d41.reset();
+    bluenes::ByteReader r41(p41.data(), p41.size());
+    std::string err41;
+    check(d41.deserialize(r41, &err41), "41-byte legacy accepted");
+    check(d41.read_4015() == src.read_4015(), "41-byte legacy preserves length state");
 
     // 36-byte payload (strip ACK1, 5 bytes from the end).
     std::vector<std::uint8_t> p36(full.begin(), full.begin() + 36);
@@ -95,10 +103,10 @@ void test_ack1_roundtrip() {
     check(src.frame_irq(), "read schedules ack, flag still set");
     bluenes::ByteWriter w;
     check(src.serialize(w), "serialize with pending ack");
-    check(w.data().size() == 41, "41-byte payload");
+    check(w.data().size() == 84, "84-byte payload");
     check(w.data()[40] == 1, "ACK1 bool byte = 1 (pending)");
 
-    // Destination: deferred ack on, deserialize the 41-byte payload. The
+    // Destination: deferred ack on, deserialize the full payload. The
     // flag is preserved (still set), and ack_pending_ is preserved by the
     // ACK1 tail.
     bluenes::Apu dst;
@@ -106,7 +114,7 @@ void test_ack1_roundtrip() {
     dst.set_deferred_ack_enabled(true);
     bluenes::ByteReader r41(w.data().data(), w.data().size());
     std::string err;
-    check(dst.deserialize(r41, &err), "deserialize 41-byte payload");
+    check(dst.deserialize(r41, &err), "deserialize full payload");
     check(dst.frame_irq(), "flag preserved on load");
     // Tick to 29833 (odd = put). On a put beat the pending ACK does not
     // clear; the flag remains set (no IRQ window reassert since past window).
@@ -156,6 +164,49 @@ void test_ack1_roundtrip() {
           "flag still set at 29834 (get) because no ACK was pending");
 }
 
+void test_waveforms_resume_with_identical_pcm() {
+    for (const std::uint8_t enabled : {1, 4, 8}) {
+        bluenes::Apu original;
+        original.reset();
+        original.write_audio_register(0x4015, enabled);
+        original.write_audio_register(0x4000, 0xBF);
+        original.write_audio_register(0x4001, 0xA2);
+        original.write_audio_register(0x4002, 0xAB);
+        original.write_audio_register(0x4003, 0x09);
+        original.write_audio_register(0x4008, 0xFF);
+        original.write_audio_register(0x400A, 0x9B);
+        original.write_audio_register(0x400B, 0x08);
+        original.write_audio_register(0x400C, 0x3F);
+        original.write_audio_register(0x400E, 0x82);
+        original.write_audio_register(0x400F, 0x08);
+        for (int i = 0; i < 18000; ++i) original.tick();
+        bluenes::ByteWriter w;
+        check(original.serialize(w), "save active waveform");
+        bluenes::Apu restored;
+        std::string error;
+        bluenes::ByteReader r(w.data().data(), w.data().size());
+        check(restored.deserialize(r, &error), "restore active waveform: " + error);
+        original.enable_audio(true);
+        restored.enable_audio(true);
+        for (int i = 0; i < 7000; ++i) {
+            original.tick();
+            restored.tick();
+        }
+        std::int16_t first[256]{}, second[256]{};
+        const int n = original.drain_audio(first, 256);
+        const int m = restored.drain_audio(second, 256);
+        check(n == m && n > 100, "saved waveform retains the sample stream");
+        bool nonzero = false;
+        bool equal = n == m;
+        for (int i = 0; i < n; ++i) {
+            nonzero |= first[i] != 0;
+            equal &= first[i] == second[i];
+        }
+        check(nonzero && equal, "register path emits matching restored PCM: " +
+                                std::to_string(enabled));
+    }
+}
+
 void test_malformed_rejected_without_mutation() {
     bluenes::Apu src = make_state();
     bluenes::ByteWriter w;
@@ -191,20 +242,21 @@ void test_malformed_rejected_without_mutation() {
         std::vector<std::uint8_t> bad(good.begin(), good.begin() + 39);
         expect_reject(bad, "39-byte payload rejected (no valid extent)");
     }
-    // Extra byte after ACK1.
+    // Extra byte after AUD1.
     {
         std::vector<std::uint8_t> bad = good;
         bad.push_back(0x00);
-        expect_reject(bad, "42-byte payload rejected (trailing byte)");
+        expect_reject(bad, "85-byte payload rejected (trailing byte)");
     }
 }
 
 }  // namespace
 
 int main() {
-    test_roundtrip_41_bytes();
+    test_roundtrip_84_bytes();
     test_legacy_8_26_36_accepted();
     test_ack1_roundtrip();
+    test_waveforms_resume_with_identical_pcm();
     test_malformed_rejected_without_mutation();
     if (failures != 0) {
         std::cerr << "apu_serialize_test: " << failures << " failure(s)\n";

@@ -186,7 +186,7 @@ void test_serialize_roundtrip_and_legacy() {
     bluenes::ByteWriter w;
     check(src.serialize(w), "serialize");
     // New payload: 8 + 18 + 10 = 36 bytes.
-    check(w.data().size() == 41, "serialized payload is 41 bytes");
+    check(w.data().size() == 84, "serialized payload is 84 bytes");
 
     bluenes::Apu dst;
     dst.reset();

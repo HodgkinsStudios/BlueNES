@@ -44,6 +44,7 @@ std::vector<std::uint8_t> make_nrom() {
     solid(2, 0x00, 0xFF);  // color 2
     solid(3, 0xFF, 0xFF);  // color 3
     solid(4, 0xFF, 0x00);
+    for (int y = 0; y < 8; ++y) chr[0x1000 + 16 + 8 + y] = 0xFF;
     bytes.insert(bytes.end(), chr.begin(), chr.end());
     return bytes;
 }
@@ -152,6 +153,25 @@ void test_sprite_renders_over_background() {
     std::uint8_t rb = 0, gb = 0, bb = 0;
     bluenes::Ppu::palette_rgb(0x0F, rb, gb, bb);
     check(r.ppu.framebuffer().r(10, 14) == rb, "bg pixel at (10,14)");
+}
+
+void test_sprite_pattern_table_is_independent_of_background() {
+    for (const auto ctrl : {0x00u, 0x08u, 0x10u, 0x18u}) {
+        Rig r;
+        if (!r.load()) { check(false, "rig load"); return; }
+        setup_blank_bg(r.bus);
+        set_sprite(r.bus, 0, 10, 1, 0, 20);
+        r.bus.write(0x2000, static_cast<std::uint8_t>(ctrl));
+        r.bus.write(0x2005, 0);
+        r.bus.write(0x2005, 0);
+        r.bus.write(0x2001, 0x1E);
+        r.run_frame();
+        std::uint8_t red = 0, green = 0, blue = 0;
+        bluenes::Ppu::palette_rgb((ctrl & 8) ? 0x12 : 0x2A, red, green, blue);
+        const auto& fb = r.ppu.framebuffer();
+        check(fb.r(24, 14) == red && fb.g(24, 14) == green && fb.b(24, 14) == blue,
+              "8x8 sprite table follows only PPUCTRL bit 3, ctrl=" + std::to_string(ctrl));
+    }
 }
 
 void test_sprite_priority_behind_background() {
@@ -313,6 +333,7 @@ void test_sprite_flags_cleared_at_prerender() {
 
 int main() {
     test_sprite_renders_over_background();
+    test_sprite_pattern_table_is_independent_of_background();
     test_sprite_priority_behind_background();
     test_sprite_zero_hit_requires_both_opaque();
     test_sprite_zero_no_hit_on_transparent_bg();

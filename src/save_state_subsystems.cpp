@@ -184,6 +184,24 @@ bool Apu::serialize(ByteWriter& w) const {
     // 1 bool). Total payload: 8 + 18 + 10 + 5 = 41 bytes.
     w.u8('A'); w.u8('C'); w.u8('K'); w.u8('1');
     w.u8(ack_pending_ ? 1 : 0);
+    // AUD1 preserves oscillator and envelope state, not queued host audio.
+    w.u8('A'); w.u8('U'); w.u8('D'); w.u8('1');
+    auto pulse = [&w](const PulseChannel& z) {
+        w.u8(static_cast<std::uint8_t>(z.duty | (z.length_halt ? 4 : 0) |
+             (z.const_volume ? 8 : 0) | (z.env_start ? 16 : 0) |
+             (z.odd_cycle ? 32 : 0) | (z.sweep_reload ? 64 : 0)));
+        w.u8(z.volume); w.u8(z.env_level); w.u8(z.env_divider);
+        w.u8(z.phase); w.u8(z.sweep); w.u8(z.sweep_divider);
+        w.u16(z.period); w.u16(z.timer);
+    };
+    pulse(pulse1_); pulse(pulse2_);
+    w.u8(static_cast<std::uint8_t>((triangle_.control ? 1 : 0) | (triangle_.reload ? 2 : 0)));
+    w.u8(triangle_.reload_value); w.u8(triangle_.linear); w.u8(triangle_.phase);
+    w.u16(triangle_.period); w.u16(triangle_.timer);
+    w.u8(static_cast<std::uint8_t>((noise_.short_mode ? 1 : 0) | (noise_.length_halt ? 2 : 0) |
+                                 (noise_.const_volume ? 4 : 0) | (noise_.env_start ? 8 : 0)));
+    w.u8(noise_.rate); w.u8(noise_.volume); w.u8(noise_.env_level); w.u8(noise_.env_divider);
+    w.u16(noise_.timer); w.u16(noise_.shift);
     return true;
 }
 
@@ -195,9 +213,10 @@ bool Apu::deserialize(ByteReader& r, std::string* error) {
     //   18 bytes -> 26-byte (AFC1 only)
     //   28 bytes -> 36-byte (AFC1 + LEN1)
     //   33 bytes -> 41-byte (AFC1 + LEN1 + ACK1)
+    //   76 bytes -> 84-byte (previous tails plus AUD1)
     // Any other extent is rejected before commit.
     const std::size_t ext = r.remaining();
-    if (ext != 0 && ext != 18 && ext != 28 && ext != 33) {
+    if (ext != 0 && ext != 18 && ext != 28 && ext != 33 && ext != 76) {
         if (error) *error = "apu: malformed tail extent";
         return false;
     }
@@ -257,7 +276,7 @@ bool Apu::deserialize(ByteReader& r, std::string* error) {
 
         // LEN1 (10 bytes) is present when ext is 28 or 33; absent when ext
         // is 18.
-        if (ext == 28 || ext == 33) {
+        if (ext >= 28) {
             const std::uint8_t l0 = r.u8();
             const std::uint8_t l1 = r.u8();
             const std::uint8_t l2 = r.u8();
@@ -287,7 +306,7 @@ bool Apu::deserialize(ByteReader& r, std::string* error) {
         }
 
         // ACK1 (5 bytes) is present when ext is 33.
-        if (ext == 33) {
+        if (ext >= 33) {
             const std::uint8_t a0 = r.u8();
             const std::uint8_t a1 = r.u8();
             const std::uint8_t a2 = r.u8();
@@ -303,6 +322,52 @@ bool Apu::deserialize(ByteReader& r, std::string* error) {
                 return false;
             }
             n_ack = (b_ack != 0);
+        }
+    }
+
+    PulseChannel p1, p2;
+    TriangleChannel tr;
+    NoiseChannel no;
+    if (ext == 76) {
+        const auto a = r.u8(), u = r.u8(), d = r.u8(), v = r.u8();
+        auto fail_audio = [error] {
+            if (error) *error = "apu: invalid AUD1 waveform state";
+            return false;
+        };
+        if (a != 'A' || u != 'U' || d != 'D' || v != '1') return fail_audio();
+        auto read_pulse = [&r](PulseChannel& z) {
+            const auto flags = r.u8();
+            z.duty = flags & 3u;
+            z.length_halt = z.env_loop = (flags & 4u) != 0;
+            z.const_volume = (flags & 8u) != 0;
+            z.env_start = (flags & 16u) != 0;
+            z.odd_cycle = (flags & 32u) != 0;
+            z.sweep_reload = (flags & 64u) != 0;
+            z.volume = r.u8(); z.env_level = r.u8(); z.env_divider = r.u8();
+            z.phase = r.u8(); z.sweep = r.u8(); z.sweep_divider = r.u8();
+            z.period = r.u16(); z.timer = r.u16();
+            return r.ok() && !(flags & 0x80u) && z.volume <= 15 &&
+                   z.env_level <= 15 && z.env_divider <= 15 && z.phase <= 7 &&
+                   z.sweep_divider <= 7 && z.period <= 2047 && z.timer <= 2047;
+        };
+        if (!read_pulse(p1) || !read_pulse(p2)) return fail_audio();
+        const auto tf = r.u8();
+        tr.control = (tf & 1u) != 0;
+        tr.reload = (tf & 2u) != 0;
+        tr.reload_value = r.u8(); tr.linear = r.u8(); tr.phase = r.u8();
+        tr.period = r.u16(); tr.timer = r.u16();
+        const auto nf = r.u8();
+        no.short_mode = (nf & 1u) != 0;
+        no.length_halt = (nf & 2u) != 0;
+        no.const_volume = (nf & 4u) != 0;
+        no.env_start = (nf & 8u) != 0;
+        no.rate = r.u8(); no.volume = r.u8(); no.env_level = r.u8(); no.env_divider = r.u8();
+        no.timer = r.u16(); no.shift = r.u16();
+        if (!r.ok() || tf > 3 || tr.reload_value > 127 || tr.linear > 127 ||
+            tr.phase > 31 || tr.period > 2047 || tr.timer > 2047 ||
+            nf > 15 || no.rate > 15 || no.volume > 15 || no.env_level > 15 ||
+            no.env_divider > 15 || no.timer > 4067 || no.shift == 0 || no.shift >= 0x8000) {
+            return fail_audio();
         }
     }
 
@@ -325,6 +390,9 @@ bool Apu::deserialize(ByteReader& r, std::string* error) {
     len_enable_ = n_en;
     len_halt_ = n_halt;
     ack_pending_ = n_ack;
+    pulse1_ = p1; pulse2_ = p2;
+    triangle_ = tr; noise_ = no;
+    mixer_.reset();
     return true;
 }
 

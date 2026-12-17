@@ -17,13 +17,85 @@ constexpr std::uint8_t kDuty[4][8] = {
 // within int16 without clipping and is audible (roughly -12 dBFS for one
 // channel). One pulse channel at level 15 -> 4096, two pulse channels at
 // max -> 8192 total (well below 32767).
+constexpr std::uint16_t kNoisePeriods[16] = {
+    4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 4068
+};
+
 constexpr std::int32_t kChannelScale = 273;  // level 15 * 273 = 4095
 
 }  // namespace
 
-std::int16_t PulseChannel::output() const {
+int PulseChannel::sweep_target(bool first_channel) const {
+    const int delta = period >> (sweep & 7u);
+    return (sweep & 8u) ? int(period) - delta - (first_channel ? 1 : 0)
+                       : int(period) + delta;
+}
+
+void PulseChannel::half_frame(bool first_channel) {
+    const int target = sweep_target(first_channel);
+    if (sweep_divider == 0 && (sweep & 0x80u) && (sweep & 7u) &&
+        period >= 8 && target >= 0 && target <= 0x7FF) {
+        period = static_cast<std::uint16_t>(target);
+    }
+    if (sweep_divider == 0 || sweep_reload) {
+        sweep_divider = (sweep >> 4) & 7u;
+        sweep_reload = false;
+    } else {
+        --sweep_divider;
+    }
+}
+
+void TriangleChannel::tick(bool length_active) {
+    if (timer != 0) {
+        --timer;
+    } else {
+        timer = period;
+        if (length_active && linear != 0) phase = (phase + 1u) & 31u;
+    }
+}
+
+void TriangleChannel::quarter_frame() {
+    if (reload) linear = reload_value;
+    else if (linear != 0) --linear;
+    if (!control) reload = false;
+}
+
+std::uint8_t TriangleChannel::output() const {
+    return phase < 16 ? 15u - phase : phase - 16u;
+}
+
+void NoiseChannel::tick() {
+    if (timer != 0) {
+        --timer;
+    } else {
+        timer = kNoisePeriods[rate] - 1u;
+        const unsigned tap = short_mode ? 6u : 1u;
+        const unsigned feedback = (shift ^ (shift >> tap)) & 1u;
+        shift = static_cast<std::uint16_t>((shift >> 1) | (feedback << 14));
+    }
+}
+
+void NoiseChannel::quarter_frame() {
+    if (env_start) {
+        env_start = false;
+        env_level = 15;
+        env_divider = volume;
+    } else if (env_divider == 0) {
+        env_divider = volume;
+        if (env_level != 0) --env_level;
+        else if (length_halt) env_level = 15;
+    } else {
+        --env_divider;
+    }
+}
+
+std::uint8_t NoiseChannel::output(bool length_active) const {
+    return length_active && !(shift & 1u) ? (const_volume ? volume : env_level) : 0u;
+}
+
+std::int16_t PulseChannel::output(bool first_channel) const {
     if (!active) return 0;
-    if (period < 8) return 0;  // muted inaudible period range
+    if (period < 8 || sweep_target(first_channel) > 0x7FF) return 0;
     if (kDuty[duty & 3u][phase & 7u] == 0) return 0;
     const std::uint8_t level = const_volume ? volume : env_level;
     if (level == 0) return 0;
@@ -84,7 +156,8 @@ void PulseMixer::emit(std::int16_t s) {
     ++ring_count_;
 }
 
-void PulseMixer::tick(PulseChannel& p1, PulseChannel& p2) {
+void PulseMixer::tick(PulseChannel& p1, PulseChannel& p2,
+                      std::uint8_t triangle, std::uint8_t noise) {
     // Pulse timers clock every second CPU cycle (half-rate divider per
     // channel, independent phases). This always advances: guest state must
     // progress even when PCM output is disabled.
@@ -116,8 +189,11 @@ void PulseMixer::tick(PulseChannel& p1, PulseChannel& p2) {
     if (phase_ >= kCpuHz) {
         phase_ -= kCpuHz;
         const std::int32_t sum =
-            static_cast<std::int32_t>(p1.output()) +
-            static_cast<std::int32_t>(p2.output());
+            static_cast<std::int32_t>(p1.output(true)) +
+            static_cast<std::int32_t>(p2.output(false)) +
+            // Approximate relative NES mixer weights, in the existing PCM scale.
+            static_cast<std::int32_t>(triangle) * 310 +
+            static_cast<std::int32_t>(noise) * 200;
         const std::int32_t blocked = dc_block(sum);
         std::int32_t clamped = blocked;
         if (clamped > 32767) clamped = 32767;

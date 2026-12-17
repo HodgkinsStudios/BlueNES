@@ -27,13 +27,11 @@ public:
     void reset();
     void tick();
 
-    // NTSC APU frame counter (no audio; frame IRQ source only).
+    // NTSC APU frame counter and frame IRQ.
     // $4017 write: bit 7 mode (0 = 4-step, 1 = 5-step), bit 6 IRQ inhibit.
     // $4015 read: bit 6 reports the frame IRQ flag; read clears it.
     void write_4017(std::uint8_t value);
-    // Audio register writes ($4000-$4003, $4004-$4007, $4008-$400B,
-    // $400C-$400F, $4015). Only the length-counter state is modeled in this
-    // pass; envelope/sweep/period/linear-counter and audio output are not.
+    // Pulse, triangle, noise, and status register writes. DMC is separate.
     void write_audio_register(std::uint16_t address, std::uint8_t value);
     // Audio output toggle and PCM drain for the GUI. When disabled (default),
     // PulseMixer::tick still advances channel state but emits nothing and
@@ -89,10 +87,11 @@ private:
     std::uint8_t len_[4] = {0, 0, 0, 0};
     std::uint8_t len_enable_ = 0;   // bits 0..3 -> channels
     std::uint8_t len_halt_ = 0;     // bits 0..3 -> channels (halt flag)       // CPU cycles since the active sequence began
-    // Pulse channels and mixer (audio stage A1). Triangle/noise/sweep/DMC
-    // not implemented yet; length gating uses len_[0] and len_[1].
+    // Waveform channels use the shared hardware length counters.
     PulseChannel pulse1_;
     PulseChannel pulse2_;
+    TriangleChannel triangle_;
+    NoiseChannel noise_;
     PulseMixer  mixer_;
 };
 
