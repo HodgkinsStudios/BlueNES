@@ -42,6 +42,11 @@ public:
     bool audio_enabled() const;
     int drain_audio(std::int16_t* out, int max_samples);
     std::uint8_t read_4015();
+    // Combinational $4015-visible status without side effects: same bits as
+    // read_4015() would report, but no ACK scheduling and no flag clear.
+    // Used by the CPU read hook to distinguish the inhibited-window status
+    // pulse from a read that acknowledges a real latched flag.
+    std::uint8_t peek_status() const;
     std::uint64_t cycles() const;
     bool frame_irq() const;
     // Test-only deferred-ack controls.

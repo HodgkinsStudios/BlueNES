@@ -326,3 +326,8 @@ add_executable(bluenes_apu_deferred_ack tests/apu_deferred_ack_test.cpp)
 target_link_libraries(bluenes_apu_deferred_ack PRIVATE bluenes_core)
 target_compile_options(bluenes_apu_deferred_ack PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME bluenes_apu_deferred_ack COMMAND bluenes_apu_deferred_ack)
+
+add_executable(bluenes_apu_inhibit_window tests/apu_inhibit_window_test.cpp)
+target_link_libraries(bluenes_apu_inhibit_window PRIVATE bluenes_core)
+target_compile_options(bluenes_apu_inhibit_window PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME bluenes_apu_inhibit_window COMMAND bluenes_apu_inhibit_window)

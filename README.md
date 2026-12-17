@@ -2,9 +2,7 @@
 
 Clean-room C++17 NES emulator for Ubuntu. The project provides a headless
 `bluenes` command-line executable and an optional desktop `bluenes-gui`
-front end; both are built from the same `bluenes_core` library. Software
-sprite rendering and a frame-counter interrupt source for the NTSC APU are
-implemented; audio output is not. Accuracy of the emulation is a work in
+front end; both are built from the same `bluenes_core` library. Software sprite rendering, a frame-counter interrupt source for the NTSC APU, and pulse-channel PCM output through an SDL2 audio sink on the desktop build are implemented; the full APU mixer and the triangle, noise and DMC voices are not. Accuracy of the emulation is a work in
 progress: no claim of cycle-perfect timing or full game compatibility is
 made, and details that have not been verified in tests are not advertised
 here.
@@ -87,13 +85,13 @@ rejected at load with an explicit error.
 
 The desktop GUI provides a native File > Open NES ROM dialog, keyboard and
 gamepad remapping (including gamepad hotplug), battery-backed cartridge save
-files, and save-state slots 1–4. Audio output is not implemented. The
+files, and save-state slots 1–4. Audio is partial: pulse channels render to 48 kHz mono PCM and are played on the desktop build; triangle, noise, DMC and the full APU mixer are not implemented. The
 headless CLI accepts `--pad-frame`, `--dump-ppm`, `--dump-ram`, `--trace`,
 `--read-trace`, and related diagnostic flags; see `--help` for the current
 list.
 
-Game compatibility is incomplete. On the CP034 development build the
+Game compatibility is incomplete. On the CP035 development build the
 AccuracyCoin ROM passes 91 of 147 tests; that number is specific to that
 build and ROM and is not a general compatibility or accuracy claim.
 
-![AccuracyCoin CP034 results screen: 91 of 147 passed](assets/accuracycoin.png)
+![AccuracyCoin CP035 results screen: 91 of 147 passed](assets/accuracycoin.png)

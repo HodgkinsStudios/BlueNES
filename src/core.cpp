@@ -239,28 +239,37 @@ void Apu::write_4017(std::uint8_t value) {
     reset_delay_ = delay;
 }
 
-std::uint8_t Apu::read_4015() {
+std::uint8_t Apu::peek_status() const {
     std::uint8_t v = 0;
     for (int i = 0; i < 4; ++i) {
         if (len_[i] > 0) v |= static_cast<std::uint8_t>(1u << i);
     }
     if (frame_irq_flag_) v |= 0x40;
-    // CP033 also had the pulse envelope and (where present) DMC bit4/bit7
-    // contributions; keep whatever the current read_4015 returns by not
-    // touching bits outside 0..3 and 6. If your current read_4015 has extra
-    // bits, paste the body and I will merge; the only change in this draft
-    // is the ack-pending logic below.
+    // Inhibited-window status indication: during the two-cycle window at
+    // sequencer phases kFc4IrqFirst and kFc4IrqFirst + 1, with the 4-step
+    // mode active and inhibit set, the $4015-visible bit 6 is presented as
+    // set even though the real latched flag is clear. The pin is not driven
+    // by this indication (frame_irq() reads only the latch).
+    if (!active_mode5_ && irq_inhibit_ &&
+        (phase_ == kFc4IrqFirst || phase_ == kFc4IrqFirst + 1)) {
+        v |= 0x40;
+    }
+    return v;
+}
+
+std::uint8_t Apu::read_4015() {
+    std::uint8_t v = peek_status();
     if (deferred_ack_enabled_) {
-        // Deferred: the read observes the flag as-is (bit 6 set if the
-        // frame IRQ is currently asserted). If the flag was set on this
-        // read, schedule a pending ACK; the flag itself is NOT cleared now
-        // — it will be cleared at the next APU hardware get beat (see
-        // tick()). Two consecutive reads within the same get-put-get cadence
-        // can both observe the flag set if neither lands on a get beat;
-        // which is what the reference architecture's trace showed.
+        // Deferred mode: if the REAL latched flag is set, schedule the
+        // pending ACK. The combinational inhibited-window bit does not
+        // schedule an ACK (the latch is clear), so the pin stays quiet.
         if (frame_irq_flag_) ack_pending_ = true;
+        // The latch is not cleared here; it clears at the next get beat.
     } else {
-        frame_irq_flag_ = false;  // CP033 immediate ACK
+        // Legacy immediate-ACK fallback, preserved for the ROM-free tests
+        // that disable deferred mode. Reads clear the real latch as before,
+        // regardless of the combinational inhibited-window indication.
+        frame_irq_flag_ = false;
     }
     return v;
 }
