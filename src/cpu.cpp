@@ -2,6 +2,7 @@
 
 #include <array>
 #include <sstream>
+#include <string_view>
 
 namespace bluenes {
 
@@ -410,7 +411,7 @@ std::uint64_t Cpu::step_opcode() {
         return 2;
     }
 
-    const std::string name = info->name;
+    const std::string_view name = info->name;
     const Mode mode = info->mode;
     std::uint64_t used = info->base_cycles;
 
