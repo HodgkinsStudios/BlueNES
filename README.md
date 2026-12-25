@@ -1,5 +1,7 @@
 # BLUENES
 
+**Project status: Technical demo / showcase.** This repository is retained as a technical showcase. For the actively maintained NES and Famicom emulator from HodgkinsStudios, see [CipherNES](https://github.com/HodgkinsStudios/CipherNES).
+
 Clean-room C++17 NES emulator for Ubuntu. The project provides a headless
 `bluenes` command-line executable and an optional desktop `bluenes-gui`
 front end; both are built from the same `bluenes_core` library. Software sprite rendering, a frame-counter interrupt source for the NTSC APU, and pulse-channel PCM output through an SDL2 audio sink on the desktop build are implemented; the full APU mixer and the triangle, noise and DMC voices are not. Accuracy of the emulation is a work in
